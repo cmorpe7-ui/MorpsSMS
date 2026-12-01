@@ -2,6 +2,9 @@
 *.apk
 *.aar
 *.aab
+*.jks
+*.keystore
+keystore.properties
 
 # Gradle files
 .gradle/

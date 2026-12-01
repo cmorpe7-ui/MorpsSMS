@@ -90,12 +90,17 @@ class MessagesViewModel(val repository: SmsRepository) : ViewModel() {
         }
     }
 
-    fun markSelectedAsSpam(sampleMessages: Map<String, String>) {
+    fun markSelectedAsSpam() {
         val toBlock = _selectedThreads.value.toList()
-        val samples = toBlock.mapNotNull { sampleMessages[it] }
         viewModelScope.launch(Dispatchers.IO) {
-            repository.markMultipleAsSpam(toBlock, samples)
+            repository.markMultipleAsSpam(toBlock)
             clearSelection()
+        }
+    }
+
+    fun markAllAsRead() {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.markAllInboxAsRead()
         }
     }
 
@@ -194,7 +199,7 @@ class MessagesViewModel(val repository: SmsRepository) : ViewModel() {
 
     suspend fun importBackupJson(json: String): Boolean = repository.importBackupJson(json)
 
-    suspend fun getAllMessages(): List<MessageEntity> = repository.getAllMessages()
+    suspend fun getNonSpamMessages(): List<MessageEntity> = repository.getNonSpamMessages()
 }
 
 class MessagesViewModelFactory(private val repository: SmsRepository) : ViewModelProvider.Factory {

@@ -5,9 +5,12 @@ import android.content.Context
 import android.content.Intent
 import android.provider.Telephony
 import com.morps.sms.data.local.AppDatabase
+import com.morps.sms.data.local.prefs.AppSettingsManager
+import com.morps.sms.data.local.prefs.NotificationPrivacy
 import com.morps.sms.data.repository.SmsRepository
 import com.morps.sms.util.ContactUtils
 import com.morps.sms.util.NotificationUtils
+import com.morps.sms.util.SmartMessageAnalyzer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -27,7 +30,12 @@ class SmsDeliverReceiver : BroadcastReceiver() {
         if (messages.isNullOrEmpty()) return
 
         val fullBody = messages.joinToString("") { it.messageBody ?: "" }
-        val sender = messages.firstOrNull()?.originatingAddress ?: "Unknown"
+        val rawSender = messages.firstOrNull()?.originatingAddress ?: "Unknown"
+        val sender = SmartMessageAnalyzer.normalizeAddress(rawSender).ifBlank { "Unknown" }
+        val subId = intent.getIntExtra(
+            "subscription",
+            intent.getIntExtra("android.telephony.extra.SUBSCRIPTION_INDEX", -1)
+        )
 
         val pendingResult = goAsync()
 
@@ -52,10 +60,11 @@ class SmsDeliverReceiver : BroadcastReceiver() {
                     body = fullBody,
                     isContact = isContact,
                     contactPhotoUri = photoUri,
-                    timestamp = timestamp
+                    timestamp = timestamp,
+                    subId = subId
                 )
 
-                // 3. If legitimate (Ham): write to Android system provider, copy OTP to clipboard, and notify
+                // 3. If legitimate (Ham): write to Android system provider, copy safe OTP if privacy allows, and notify
                 if (!savedMessage.isSpam) {
                     try {
                         val values = android.content.ContentValues().apply {
@@ -66,14 +75,21 @@ class SmsDeliverReceiver : BroadcastReceiver() {
                             put(Telephony.Sms.READ, 0)
                             put(Telephony.Sms.SEEN, 0)
                             put(Telephony.Sms.TYPE, Telephony.Sms.MESSAGE_TYPE_INBOX)
+                            if (subId != -1) {
+                                put(Telephony.Sms.SUBSCRIPTION_ID, subId)
+                            }
                         }
                         context.contentResolver.insert(Telephony.Sms.Inbox.CONTENT_URI, values)
                     } catch (_: Exception) {
                         // Handled safely
                     }
 
-                    // Proactive OTP clipboard delivery (enables instant Gboard suggestion strip)
-                    val otp = com.morps.sms.util.SmartMessageAnalyzer.extractOtp(fullBody)
+                    val privacy = AppSettingsManager.getInstance(context).notificationPrivacy.value
+                    val otp = if (privacy == NotificationPrivacy.FULL && SmartMessageAnalyzer.isSafeOtp(sender, fullBody)) {
+                        SmartMessageAnalyzer.extractOtp(fullBody)
+                    } else {
+                        null
+                    }
                     if (otp != null) {
                         try {
                             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
@@ -90,7 +106,7 @@ class SmsDeliverReceiver : BroadcastReceiver() {
                     }
 
                     val displayName = contactName ?: sender
-                    NotificationUtils.showNotification(context, displayName, fullBody)
+                    NotificationUtils.showNotification(context, sender, displayName, fullBody)
                 }
             } finally {
                 pendingResult.finish()

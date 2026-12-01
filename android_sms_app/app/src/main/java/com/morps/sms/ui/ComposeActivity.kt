@@ -30,9 +30,10 @@ import com.morps.sms.SpamBlockerApp
 import com.morps.sms.ui.components.ContactAvatar
 import com.morps.sms.ui.screens.ConversationActivity
 import com.morps.sms.ui.theme.MorpsTheme
-import kotlinx.coroutines.CoroutineScope
+import com.morps.sms.util.SmartMessageAnalyzer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -45,15 +46,26 @@ class ComposeActivity : ComponentActivity() {
         val app = application as SpamBlockerApp
         val repository = app.repository
 
-        // Read destination from intent data if opened from phone dialer or contacts
-        val dataUri = intent.data
-        val recipientFromIntent = dataUri?.schemeSpecificPart ?: ""
+        // Parse destination & optional body from sms:/smsto: URI or intent extras
+        val schemePart = intent.data?.schemeSpecificPart ?: ""
+        val recipientRaw = schemePart.substringBefore("?")
+        val recipientFromIntent = SmartMessageAnalyzer.normalizeAddress(Uri.decode(recipientRaw))
+        val queryBody = schemePart.substringAfter("?", "")
+            .split("&")
+            .firstOrNull { it.startsWith("body=", ignoreCase = true) }
+            ?.substringAfter("=")
+            ?.let { Uri.decode(it) }
+        val bodyFromIntent = queryBody
+            ?: intent.getStringExtra("sms_body")
+            ?: intent.getStringExtra(Intent.EXTRA_TEXT)
+            ?: ""
 
         setContent {
             MorpsTheme {
                 val context = LocalContext.current
+                val scope = rememberCoroutineScope()
                 var recipient by remember { mutableStateOf(recipientFromIntent) }
-                var messageBody by remember { mutableStateOf("") }
+                var messageBody by remember { mutableStateOf(bodyFromIntent) }
                 var isSending by remember { mutableStateOf(false) }
                 var showScheduleDialog by remember { mutableStateOf(false) }
 
@@ -62,9 +74,17 @@ class ComposeActivity : ComponentActivity() {
                     contract = ActivityResultContracts.PickContact()
                 ) { uri: Uri? ->
                     uri?.let {
-                        val number = resolveContactNumber(it)
-                        if (number != null) {
-                            recipient = number
+                        scope.launch {
+                            val number = withContext(Dispatchers.IO) { resolveContactNumber(it) }
+                            if (number != null) {
+                                recipient = SmartMessageAnalyzer.normalizeAddress(number)
+                            } else {
+                                Toast.makeText(
+                                    this@ComposeActivity,
+                                    "Could not read phone number for contact",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
                         }
                     }
                 }
@@ -145,10 +165,10 @@ class ComposeActivity : ComponentActivity() {
                                 onClick = {
                                     if (recipient.isNotBlank() && messageBody.isNotBlank() && !isSending) {
                                         isSending = true
-                                        val target = recipient.trim()
+                                        val target = SmartMessageAnalyzer.normalizeAddress(recipient)
                                         val body = messageBody.trim()
 
-                                        CoroutineScope(Dispatchers.Main).launch {
+                                        scope.launch {
                                             val result = repository.sendOutgoingSms(
                                                 context = this@ComposeActivity,
                                                 recipient = target,
@@ -173,7 +193,7 @@ class ComposeActivity : ComponentActivity() {
                                 enabled = recipient.isNotBlank() && messageBody.isNotBlank() && !isSending,
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = MaterialTheme.colorScheme.primary,
-                                    contentColor = Color.Black
+                                    contentColor = MaterialTheme.colorScheme.onPrimary
                                 ),
                                 shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier
@@ -190,6 +210,17 @@ class ComposeActivity : ComponentActivity() {
 
                 // Schedule SMS Dialog in Compose Screen
                 if (showScheduleDialog) {
+                    val tomorrowDelayMs = remember(showScheduleDialog) {
+                        val now = Calendar.getInstance()
+                        val target = Calendar.getInstance().apply {
+                            add(Calendar.DAY_OF_YEAR, 1)
+                            set(Calendar.HOUR_OF_DAY, 9)
+                            set(Calendar.MINUTE, 0)
+                            set(Calendar.SECOND, 0)
+                            set(Calendar.MILLISECOND, 0)
+                        }
+                        (target.timeInMillis - now.timeInMillis).coerceAtLeast(60_000L)
+                    }
                     AlertDialog(
                         onDismissRequest = { showScheduleDialog = false },
                         title = {
@@ -210,12 +241,12 @@ class ComposeActivity : ComponentActivity() {
                                 listOf(
                                     "In 15 minutes" to (15 * 60 * 1000L),
                                     "In 1 hour" to (60 * 60 * 1000L),
-                                    "Tomorrow morning (9:00 AM)" to (12 * 60 * 60 * 1000L)
+                                    "Tomorrow morning (9:00 AM)" to tomorrowDelayMs
                                 ).forEach { (label, delayMs) ->
                                     OutlinedButton(
                                         onClick = {
                                             if (recipient.isNotBlank() && messageBody.isNotBlank()) {
-                                                val target = recipient.trim()
+                                                val target = SmartMessageAnalyzer.normalizeAddress(recipient)
                                                 val msg = messageBody.trim()
                                                 showScheduleDialog = false
                                                 val workRequest = androidx.work.OneTimeWorkRequestBuilder<com.morps.sms.worker.ScheduledSmsWorker>()
@@ -301,7 +332,7 @@ class ComposeActivity : ComponentActivity() {
                                     shape = RoundedCornerShape(12.dp),
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = MaterialTheme.colorScheme.primary,
-                                        contentColor = Color.Black
+                                        contentColor = MaterialTheme.colorScheme.onPrimary
                                     )
                                 ) {
                                     Icon(Icons.Default.Event, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -323,34 +354,38 @@ class ComposeActivity : ComponentActivity() {
     }
 
     private fun resolveContactNumber(contactUri: Uri): String? {
-        var phoneNumber: String? = null
-        val cursor = contentResolver.query(contactUri, null, null, null, null)
-        cursor?.use {
-            if (it.moveToFirst()) {
-                val idIndex = it.getColumnIndex(ContactsContract.Contacts._ID)
-                val hasPhoneIndex = it.getColumnIndex(ContactsContract.Contacts.HAS_PHONE_NUMBER)
-                val id = if (idIndex != -1) it.getString(idIndex) else null
-                val hasPhone = if (hasPhoneIndex != -1) it.getInt(hasPhoneIndex) > 0 else false
+        return try {
+            var phoneNumber: String? = null
+            val cursor = contentResolver.query(contactUri, null, null, null, null)
+            cursor?.use {
+                if (it.moveToFirst()) {
+                    val idIndex = it.getColumnIndex(ContactsContract.Contacts._ID)
+                    val hasPhoneIndex = it.getColumnIndex(ContactsContract.Contacts.HAS_PHONE_NUMBER)
+                    val id = if (idIndex != -1) it.getString(idIndex) else null
+                    val hasPhone = if (hasPhoneIndex != -1) it.getInt(hasPhoneIndex) > 0 else false
 
-                if (hasPhone && id != null) {
-                    val phoneCursor = contentResolver.query(
-                        ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-                        null,
-                        "${ContactsContract.CommonDataKinds.Phone.CONTACT_ID} = ?",
-                        arrayOf(id),
-                        null
-                    )
-                    phoneCursor?.use { pCursor ->
-                        if (pCursor.moveToFirst()) {
-                            val numberIndex = pCursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
-                            if (numberIndex != -1) {
-                                phoneNumber = pCursor.getString(numberIndex)
+                    if (hasPhone && id != null) {
+                        val phoneCursor = contentResolver.query(
+                            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                            null,
+                            "${ContactsContract.CommonDataKinds.Phone.CONTACT_ID} = ?",
+                            arrayOf(id),
+                            null
+                        )
+                        phoneCursor?.use { pCursor ->
+                            if (pCursor.moveToFirst()) {
+                                val numberIndex = pCursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                                if (numberIndex != -1) {
+                                    phoneNumber = pCursor.getString(numberIndex)
+                                }
                             }
                         }
                     }
                 }
             }
+            phoneNumber
+        } catch (_: Exception) {
+            null
         }
-        return phoneNumber
     }
 }

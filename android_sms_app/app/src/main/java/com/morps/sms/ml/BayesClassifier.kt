@@ -10,10 +10,10 @@ import kotlin.math.max
 
 object BayesClassifier {
 
-    private val MOBILE_PATTERN = Pattern.compile("""^(\+?63|0)?9\d{9}${'$'}""")
+    internal val MOBILE_PATTERN = Pattern.compile("""^(\+?63|0)?9\d{9}${'$'}""")
 
     // Philippine scam trigger keywords
-    private val BANK_KEYWORDS = listOf(
+    internal val BANK_KEYWORDS = listOf(
         "gcash", "maya", "bdo", "bpi", "metrobank", "unionbank",
         "landbank", "rcbc", "security bank", "palawan", "cimb",
         "e-wallet", "online banking", "bank account", "komo", "diskartech",
@@ -22,7 +22,7 @@ object BayesClassifier {
         "verify your account", "update your account", "re-activate your account", "wallet suspended"
     )
 
-    private val GAMBLING_KEYWORDS = listOf(
+    internal val GAMBLING_KEYWORDS = listOf(
         "jili", "casino", "slot", "slots", "sabong", "color game", "free bet",
         "deposit bonus", "scatter", "free 100", "free 777", "jackpot", "vip club",
         "tongits", "bingo", "pagcor", "free spin", "free spins", "bonus 100", "taya",
@@ -42,7 +42,7 @@ object BayesClassifier {
         "panalo mo sa bingo", "ph889", "play, win, and collect", "golden hour"
     )
 
-    private val LOAN_KEYWORDS = listOf(
+    internal val LOAN_KEYWORDS = listOf(
         "pautang", "pesoloan", "mabilis cash", "fast loan", "quick loan",
         "instant loan", "loan approved", "guaranteed approval", "no requirements",
         "cash loan", "easy loan", "pera loan", "online loan", "disbursement",
@@ -62,7 +62,7 @@ object BayesClassifier {
         "pautang", "pesoloan", "mabilis cash", "cashalo", "digido", "finbro", "quick cash"
     )
 
-    private val JOB_KEYWORDS = listOf(
+    internal val JOB_KEYWORDS = listOf(
         "part time", "parttime", "part-time", "daily salary", "daily income",
         "wfh", "work from home", "commission task", "shopee agent", "lazada agent",
         "telegram recruiter", "whatsapp recruiter", "like and follow",
@@ -92,16 +92,16 @@ object BayesClassifier {
     )
 
     // Suspicious URL patterns common in PH SMS spam
-    private val URL_SHORTENER_REGEX = Regex(
+    internal val URL_SHORTENER_REGEX = Regex(
         """(?i)(bit\.ly|tinyurl\.com|tinyurl|t\.me|cutt\.ly|shorturl\.at|shorturl|is\.gd|rb\.gy|wa\.me|v\.gd|shor\.by|tiny\.cc|rebrand\.ly|s\.id|ow\.ly|bit\.do|gg\.gg|app\.link|shorten\.is|t\.ly)"""
     )
-    private val RAW_IP_URL_REGEX = Regex(
+    internal val RAW_IP_URL_REGEX = Regex(
         """(?i)https?://\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}"""
     )
-    private val SUSPICIOUS_TLD_REGEX = Regex(
+    internal val SUSPICIOUS_TLD_REGEX = Regex(
         """(?i)\.(top|xyz|club|click|buzz|vip|work|live|link|rest|icu|cam|cyou|shop|cc|site|fun|online|pro|asia|pw|bar|cloud|one|win|bet|games|phdula)(/|\s|${'$'})"""
     )
-    private val GENERAL_URL_REGEX = Regex(
+    internal val GENERAL_URL_REGEX = Regex(
         """(?i)(https?://|www\.)[^\s/$.?#].[^\s]*"""
     )
 
@@ -172,9 +172,9 @@ object BayesClassifier {
         return tokens
     }
 
-    private var cachedTotalHam: Double? = null
-    private var cachedTotalSpam: Double? = null
-    private var cachedVocabSize: Double? = null
+    @Volatile private var cachedTotalHam: Double? = null
+    @Volatile private var cachedTotalSpam: Double? = null
+    @Volatile private var cachedVocabSize: Double? = null
 
     fun invalidateCache() {
         cachedTotalHam = null
@@ -479,25 +479,21 @@ object BayesClassifier {
         val tokens = tokenize(message)
         if (tokens.isEmpty()) return
 
-        val existingStats = wordStatDao.getStatsForWords(tokens).associateBy { it.word }
-        val updatedList = mutableListOf<WordStatEntity>()
-
-        for (token in tokens) {
+        val tokenCounts = tokens.groupingBy { it }.eachCount()
+        val existingStats = wordStatDao.getStatsForWords(tokenCounts.keys.toList()).associateBy { it.word }
+        val updatedList = tokenCounts.map { (token, count) ->
+            val delta = weight * count
             val existing = existingStats[token]
             if (existing != null) {
-                updatedList.add(
-                    existing.copy(
-                        spamCount = if (isSpam) existing.spamCount + weight else existing.spamCount,
-                        hamCount = if (!isSpam) existing.hamCount + weight else existing.hamCount
-                    )
+                existing.copy(
+                    spamCount = if (isSpam) existing.spamCount + delta else existing.spamCount,
+                    hamCount = if (!isSpam) existing.hamCount + delta else existing.hamCount
                 )
             } else {
-                updatedList.add(
-                    WordStatEntity(
-                        word = token,
-                        spamCount = if (isSpam) weight else 0,
-                        hamCount = if (!isSpam) weight else 0
-                    )
+                WordStatEntity(
+                    word = token,
+                    spamCount = if (isSpam) delta else 0,
+                    hamCount = if (!isSpam) delta else 0
                 )
             }
         }
@@ -516,22 +512,18 @@ object BayesClassifier {
         val tokens = tokenize(message)
         if (tokens.isEmpty()) return
 
-        val existingStats = wordStatDao.getStatsForWords(tokens).associateBy { it.word }
-        val updatedList = mutableListOf<WordStatEntity>()
-
-        for (token in tokens) {
+        val tokenCounts = tokens.groupingBy { it }.eachCount()
+        val existingStats = wordStatDao.getStatsForWords(tokenCounts.keys.toList()).associateBy { it.word }
+        val updatedList = tokenCounts.map { (token, count) ->
+            val delta = weight * count
             val existing = existingStats[token]
             if (existing != null) {
-                updatedList.add(
-                    existing.copy(
-                        spamCount = (existing.spamCount - weight).coerceAtLeast(0),
-                        hamCount = existing.hamCount + weight
-                    )
+                existing.copy(
+                    spamCount = (existing.spamCount - delta).coerceAtLeast(0),
+                    hamCount = existing.hamCount + delta
                 )
             } else {
-                updatedList.add(
-                    WordStatEntity(word = token, spamCount = 0, hamCount = weight)
-                )
+                WordStatEntity(word = token, spamCount = 0, hamCount = delta)
             }
         }
         wordStatDao.insertOrUpdate(updatedList)

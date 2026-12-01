@@ -9,6 +9,7 @@ import com.morps.sms.data.local.entity.MessageEntity
 import com.morps.sms.data.local.entity.WordStatEntity
 import com.morps.sms.data.local.prefs.AppSettingsManager
 import com.morps.sms.ml.BayesClassifier
+import com.morps.sms.util.SmartMessageAnalyzer
 import com.morps.sms.util.SmsSender
 import kotlinx.coroutines.flow.Flow
 import org.json.JSONArray
@@ -32,7 +33,7 @@ class SmsRepository(
     fun searchInbox(query: String): Flow<List<MessageEntity>> = messageDao.searchInbox(query)
 
     fun getConversationMessages(sender: String): Flow<List<MessageEntity>> =
-        messageDao.getConversationMessages(sender)
+        messageDao.getConversationMessages(SmartMessageAnalyzer.normalizeAddress(sender))
 
     fun getBlockedNumbers(): Flow<List<BlockedNumberEntity>> = blockedNumberDao.getAllBlockedNumbers()
 
@@ -42,10 +43,13 @@ class SmsRepository(
         body: String,
         isContact: Boolean,
         contactPhotoUri: String? = null,
-        timestamp: Long = System.currentTimeMillis()
+        timestamp: Long = System.currentTimeMillis(),
+        subId: Int = -1
     ): MessageEntity {
+        val normalizedSender = SmartMessageAnalyzer.normalizeAddress(sender).ifBlank { "Unknown" }
+
         // 1. Manual Blacklist check: If explicitly blocked, mark as spam immediately
-        val isExplicitlyBlocked = blockedNumberDao.isBlocked(sender)
+        val isExplicitlyBlocked = blockedNumberDao.isBlocked(normalizedSender)
 
         // Read user-customized AI thresholds and whitelist preferences
         val settings = context?.let { AppSettingsManager.getInstance(it) }
@@ -54,14 +58,10 @@ class SmsRepository(
         val phShield = settings?.philippineShield?.value ?: true
 
         // 2. Evaluate active threat reason
-        val threatReason = if (phShield) BayesClassifier.getThreatReason(body, sender) else null
+        val threatReason = if (phShield) BayesClassifier.getThreatReason(body, normalizedSender) else null
 
-        // 3. Only treat as authentic OTP if there are NO suspicious URLs and NO threat reasons
-        val rawOtp = com.morps.sms.util.SmartMessageAnalyzer.extractOtp(body)
-        val hasSuspiciousUrl = body.contains("http://", ignoreCase = true) ||
-                body.contains("https://", ignoreCase = true) ||
-                body.contains("www.", ignoreCase = true)
-        val isAuthenticOtp = rawOtp != null && threatReason == null && !hasSuspiciousUrl
+        // 3. Only treat as authentic OTP if there are NO URLs and NO scam/threat signals
+        val isAuthenticOtp = threatReason == null && SmartMessageAnalyzer.isSafeOtp(normalizedSender, body)
 
         val (spamProbability, isSpam) = when {
             isExplicitlyBlocked -> Pair(1.0f, true)
@@ -69,7 +69,7 @@ class SmsRepository(
             threatReason != null -> Pair(0.95f, true)
             isAuthenticOtp -> Pair(0.0f, false)
             else -> {
-                val score = BayesClassifier.predict(wordStatDao, body, phShield, sender)
+                val score = BayesClassifier.predict(wordStatDao, body, phShield, normalizedSender)
                 Pair(score, score >= threshold)
             }
         }
@@ -77,7 +77,7 @@ class SmsRepository(
         val normalizedTimestamp = if (timestamp in 1L..99999999999L) timestamp * 1000L else if (timestamp > 0) timestamp else System.currentTimeMillis()
 
         val entity = MessageEntity(
-            sender = sender,
+            sender = normalizedSender,
             senderName = senderName,
             body = body,
             timestamp = normalizedTimestamp,
@@ -85,6 +85,7 @@ class SmsRepository(
             spamProbability = spamProbability,
             isRead = false,
             isOutgoing = false,
+            subId = subId,
             contactPhotoUri = contactPhotoUri
         )
 
@@ -102,16 +103,15 @@ class SmsRepository(
     }
 
     suspend fun markAsSpam(message: MessageEntity) {
-        messageDao.updateThreadSpamStatus(message.sender, isSpam = true)
-        // Automatically add sender to blocked numbers blacklist
+        val normalizedSender = SmartMessageAnalyzer.normalizeAddress(message.sender)
+        messageDao.updateThreadSpamStatus(normalizedSender, isSpam = true)
         blockedNumberDao.blockNumber(
             BlockedNumberEntity(
-                phoneNumber = message.sender,
+                phoneNumber = normalizedSender,
                 reason = "Reported Spam"
             )
         )
-        // Incremental active learning: Learn all messages in this conversation as Spam
-        val threadMessages = messageDao.getMessagesBySender(message.sender)
+        val threadMessages = messageDao.getMessagesBySender(normalizedSender)
         if (threadMessages.isNotEmpty()) {
             for (msg in threadMessages) {
                 BayesClassifier.train(wordStatDao, msg.body, isSpam = true)
@@ -122,11 +122,10 @@ class SmsRepository(
     }
 
     suspend fun markAsNotSpam(message: MessageEntity) {
-        messageDao.updateThreadSpamStatus(message.sender, isSpam = false)
-        // Remove sender from blocked numbers blacklist
-        blockedNumberDao.unblockByNumber(message.sender)
-        // Incremental active learning: Recover false positive for all messages in thread
-        val threadMessages = messageDao.getMessagesBySender(message.sender)
+        val normalizedSender = SmartMessageAnalyzer.normalizeAddress(message.sender)
+        messageDao.updateThreadSpamStatus(normalizedSender, isSpam = false)
+        blockedNumberDao.unblockByNumber(normalizedSender)
+        val threadMessages = messageDao.getMessagesBySender(normalizedSender)
         if (threadMessages.isNotEmpty()) {
             for (msg in threadMessages) {
                 BayesClassifier.untrainSpamAndLearnHam(wordStatDao, msg.body)
@@ -136,9 +135,11 @@ class SmsRepository(
         }
     }
 
-    suspend fun markMultipleAsSpam(senders: List<String>, sampleMessages: List<String>) {
-        messageDao.updateMultipleThreadsSpamStatus(senders, isSpam = true)
-        for (sender in senders) {
+    suspend fun markMultipleAsSpam(senders: List<String>) {
+        val normalizedSenders = senders.map { SmartMessageAnalyzer.normalizeAddress(it) }.distinct()
+        if (normalizedSenders.isEmpty()) return
+        messageDao.updateMultipleThreadsSpamStatus(normalizedSenders, isSpam = true)
+        for (sender in normalizedSenders) {
             blockedNumberDao.blockNumber(
                 BlockedNumberEntity(
                     phoneNumber = sender,
@@ -150,13 +151,10 @@ class SmsRepository(
                 BayesClassifier.train(wordStatDao, msg.body, isSpam = true)
             }
         }
-        for (msg in sampleMessages) {
-            BayesClassifier.train(wordStatDao, msg, isSpam = true)
-        }
     }
 
     suspend fun togglePin(sender: String, isPinned: Boolean) {
-        messageDao.setThreadPinned(sender, isPinned)
+        messageDao.setThreadPinned(SmartMessageAnalyzer.normalizeAddress(sender), isPinned)
     }
 
     suspend fun toggleStar(id: Long, isStarred: Boolean) {
@@ -172,7 +170,11 @@ class SmsRepository(
     }
 
     suspend fun markThreadAsRead(sender: String) {
-        messageDao.markThreadAsRead(sender)
+        messageDao.markThreadAsRead(SmartMessageAnalyzer.normalizeAddress(sender))
+    }
+
+    suspend fun markAllInboxAsRead() {
+        messageDao.markAllInboxAsRead()
     }
 
     suspend fun deleteMessage(message: MessageEntity) {
@@ -189,22 +191,25 @@ class SmsRepository(
     }
 
     suspend fun deleteThread(sender: String) {
-        messageDao.deleteThread(sender)
+        val normalizedSender = SmartMessageAnalyzer.normalizeAddress(sender)
+        messageDao.deleteThread(normalizedSender)
         context?.let { ctx ->
             try {
                 ctx.contentResolver.delete(
                     Telephony.Sms.CONTENT_URI,
                     "${Telephony.Sms.ADDRESS} = ?",
-                    arrayOf(sender)
+                    arrayOf(normalizedSender)
                 )
             } catch (_: Exception) {}
         }
     }
 
     suspend fun deleteMultipleThreads(senders: List<String>) {
-        messageDao.deleteMultipleThreads(senders)
+        val normalizedSenders = senders.map { SmartMessageAnalyzer.normalizeAddress(it) }.distinct()
+        if (normalizedSenders.isEmpty()) return
+        messageDao.deleteMultipleThreads(normalizedSenders)
         context?.let { ctx ->
-            for (sender in senders) {
+            for (sender in normalizedSenders) {
                 try {
                     ctx.contentResolver.delete(
                         Telephony.Sms.CONTENT_URI,
@@ -218,25 +223,28 @@ class SmsRepository(
 
     suspend fun deleteAndMarkSpam(message: MessageEntity) {
         markAsSpam(message)
-        messageDao.deleteThread(message.sender)
+        messageDao.deleteThread(SmartMessageAnalyzer.normalizeAddress(message.sender))
     }
 
     suspend fun blockNumber(phoneNumber: String, reason: String = "Manual Block") {
-        blockedNumberDao.blockNumber(BlockedNumberEntity(phoneNumber, reason))
-        messageDao.updateThreadSpamStatus(phoneNumber, true)
+        val normalized = SmartMessageAnalyzer.normalizeAddress(phoneNumber)
+        if (normalized.isBlank()) return
+        blockedNumberDao.blockNumber(BlockedNumberEntity(normalized, reason))
+        messageDao.updateThreadSpamStatus(normalized, true)
     }
 
     suspend fun unblockNumber(phoneNumber: String) {
-        blockedNumberDao.unblockByNumber(phoneNumber)
-        messageDao.updateThreadSpamStatus(phoneNumber, false)
+        val normalized = SmartMessageAnalyzer.normalizeAddress(phoneNumber)
+        blockedNumberDao.unblockByNumber(normalized)
+        messageDao.updateThreadSpamStatus(normalized, false)
     }
 
     suspend fun syncExistingSms(context: Context, forceFullSync: Boolean = false) {
         SmsSyncManager.syncExistingSmsIfNeeded(context, database, forceFullSync)
     }
 
-    suspend fun getAllMessages(): List<MessageEntity> {
-        return messageDao.getAllMessagesList()
+    suspend fun getNonSpamMessages(): List<MessageEntity> {
+        return messageDao.getNonSpamMessagesList()
     }
 
     suspend fun exportBackupJson(): String {
@@ -254,11 +262,37 @@ class SmsRepository(
                 put("isOutgoing", m.isOutgoing)
                 put("isPinned", m.isPinned)
                 put("isStarred", m.isStarred)
+                put("subId", m.subId)
             }
             msgsArray.put(obj)
         }
         root.put("messages", msgsArray)
-        root.put("version", 1)
+
+        val blockedArray = JSONArray()
+        for (b in blockedNumberDao.getAllBlockedNumbersList()) {
+            blockedArray.put(
+                JSONObject().apply {
+                    put("phoneNumber", b.phoneNumber)
+                    put("reason", b.reason)
+                    put("timestamp", b.timestamp)
+                }
+            )
+        }
+        root.put("blockedNumbers", blockedArray)
+
+        val wordStatsArray = JSONArray()
+        for (w in wordStatDao.getAllStats()) {
+            wordStatsArray.put(
+                JSONObject().apply {
+                    put("word", w.word)
+                    put("hamCount", w.hamCount)
+                    put("spamCount", w.spamCount)
+                }
+            )
+        }
+        root.put("wordStats", wordStatsArray)
+
+        root.put("version", 2)
         root.put("exportedAt", System.currentTimeMillis())
         return root.toString(2)
     }
@@ -270,9 +304,9 @@ class SmsRepository(
             val toInsert = mutableListOf<MessageEntity>()
             for (i in 0 until msgsArray.length()) {
                 val obj = msgsArray.getJSONObject(i)
-                val sender = obj.getString("sender")
+                val sender = SmartMessageAnalyzer.normalizeAddress(obj.getString("sender"))
                 val timestamp = obj.getLong("timestamp")
-                if (messageDao.messageExists(sender, timestamp) == 0) {
+                if (sender.isNotBlank() && messageDao.messageExists(sender, timestamp) == 0) {
                     toInsert.add(
                         MessageEntity(
                             sender = sender,
@@ -283,13 +317,53 @@ class SmsRepository(
                             isRead = obj.optBoolean("isRead", true),
                             isOutgoing = obj.optBoolean("isOutgoing", false),
                             isPinned = obj.optBoolean("isPinned", false),
-                            isStarred = obj.optBoolean("isStarred", false)
+                            isStarred = obj.optBoolean("isStarred", false),
+                            subId = obj.optInt("subId", -1)
                         )
                     )
                 }
             }
             if (toInsert.isNotEmpty()) {
                 messageDao.insertAll(toInsert)
+            }
+
+            val blockedArray = root.optJSONArray("blockedNumbers")
+            if (blockedArray != null) {
+                for (i in 0 until blockedArray.length()) {
+                    val obj = blockedArray.getJSONObject(i)
+                    val phone = SmartMessageAnalyzer.normalizeAddress(obj.optString("phoneNumber", ""))
+                    if (phone.isNotBlank()) {
+                        blockedNumberDao.blockNumber(
+                            BlockedNumberEntity(
+                                phoneNumber = phone,
+                                reason = obj.optString("reason", "Restored Backup"),
+                                timestamp = obj.optLong("timestamp", System.currentTimeMillis())
+                            )
+                        )
+                    }
+                }
+            }
+
+            val wordStatsArray = root.optJSONArray("wordStats")
+            if (wordStatsArray != null) {
+                val stats = mutableListOf<WordStatEntity>()
+                for (i in 0 until wordStatsArray.length()) {
+                    val obj = wordStatsArray.getJSONObject(i)
+                    val word = obj.optString("word", "")
+                    if (word.isNotBlank()) {
+                        stats.add(
+                            WordStatEntity(
+                                word = word,
+                                hamCount = obj.optInt("hamCount", 0),
+                                spamCount = obj.optInt("spamCount", 0)
+                            )
+                        )
+                    }
+                }
+                if (stats.isNotEmpty()) {
+                    wordStatDao.insertOrUpdate(stats)
+                    BayesClassifier.invalidateCache()
+                }
             }
             true
         } catch (_: Exception) {

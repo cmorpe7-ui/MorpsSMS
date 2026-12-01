@@ -1,8 +1,11 @@
 package com.morps.sms.ui.components
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Build
+import android.os.PersistableBundle
 import android.widget.Toast
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -27,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
@@ -50,17 +54,16 @@ import kotlin.math.roundToInt
 fun MorpsMessageCard(
     message: MessageEntity,
     isSpamTab: Boolean,
+    simLabel: String? = null,
     isSelectionMode: Boolean = false,
     isSelected: Boolean = false,
     searchQuery: String = "",
     onCardClick: () -> Unit = {},
     onLongClick: () -> Unit = {},
     onTogglePin: () -> Unit = {},
-    onToggleStar: () -> Unit = {},
     onMarkAsSpam: () -> Unit = {},
     onMarkAsNotSpam: () -> Unit = {},
     onDelete: () -> Unit = {},
-    onDeleteAndSpam: () -> Unit = {},
     onMarkUnread: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -102,6 +105,8 @@ fun MorpsMessageCard(
     val rightSwipeThresholdPx = with(density) { rightSwipeThresholdDp.toPx() }
     val fullLeftSwipeThresholdDp = 155.dp
     val fullLeftSwipeThresholdPx = with(density) { fullLeftSwipeThresholdDp.toPx() }
+    val swipeRevealProgress = (-currentOffset / maxLeftRevealPx).coerceIn(0f, 1f)
+    val rightRevealProgress = (currentOffset / rightSwipeThresholdPx).coerceIn(0f, 1f)
 
     val draggableState = rememberDraggableState { delta ->
         dragOffset = (dragOffset + delta).coerceIn(-maxLeftRevealPx * 1.35f, rightSwipeThresholdPx * 1.5f)
@@ -112,7 +117,7 @@ fun MorpsMessageCard(
             .fillMaxWidth()
             .clipToBounds()
     ) {
-        // 1. BEHIND - LEFT ACTION: SWIPE RIGHT -> UNREAD / READ (iOS Blue)
+        // 1. BEHIND - LEFT ACTION: SWIPE RIGHT -> UNREAD / READ
         if (currentOffset > 0f) {
             Box(
                 modifier = Modifier
@@ -125,7 +130,14 @@ fun MorpsMessageCard(
                 contentAlignment = Alignment.CenterStart
             ) {
                 Row(
-                    modifier = Modifier.padding(start = 24.dp),
+                    modifier = Modifier
+                        .padding(start = 24.dp)
+                        .graphicsLayer {
+                            alpha = 0.45f + 0.55f * rightRevealProgress
+                            val scale = 0.9f + 0.1f * rightRevealProgress
+                            scaleX = scale
+                            scaleY = scale
+                        },
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -145,7 +157,7 @@ fun MorpsMessageCard(
             }
         }
 
-        // 2. BEHIND - RIGHT ACTIONS: SWIPE LEFT -> PIN, SPAM, DELETE (iOS 3-Button Tray)
+        // 2. BEHIND - RIGHT ACTIONS: SWIPE LEFT -> PIN, SPAM, DELETE
         if (currentOffset < 0f) {
             Box(
                 modifier = Modifier
@@ -157,6 +169,13 @@ fun MorpsMessageCard(
                     modifier = Modifier.fillMaxSize(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val actionGraphics: Modifier = Modifier.graphicsLayer {
+                        alpha = 0.4f + 0.6f * swipeRevealProgress
+                        val scale = 0.92f + 0.08f * swipeRevealProgress
+                        scaleX = scale
+                        scaleY = scale
+                    }
+
                     // Button 1: Pin
                     Box(
                         modifier = Modifier
@@ -170,6 +189,7 @@ fun MorpsMessageCard(
                         contentAlignment = Alignment.Center
                     ) {
                         Column(
+                            modifier = actionGraphics,
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center
                         ) {
@@ -202,6 +222,7 @@ fun MorpsMessageCard(
                         contentAlignment = Alignment.Center
                     ) {
                         Column(
+                            modifier = actionGraphics,
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center
                         ) {
@@ -234,6 +255,7 @@ fun MorpsMessageCard(
                         contentAlignment = Alignment.Center
                     ) {
                         Column(
+                            modifier = actionGraphics,
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center
                         ) {
@@ -258,8 +280,8 @@ fun MorpsMessageCard(
 
         // 3. FOREGROUND MESSAGE CARD
         val cardBgColor by animateColorAsState(
-            targetValue = if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.2f) else MaterialTheme.colorScheme.background,
-            animationSpec = tween(durationMillis = 200),
+            targetValue = if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f) else MaterialTheme.colorScheme.background,
+            animationSpec = tween(durationMillis = 180),
             label = "cardSelectionBg"
         )
 
@@ -374,7 +396,7 @@ fun MorpsMessageCard(
                                     Icon(
                                         imageVector = Icons.Default.PushPin,
                                         contentDescription = "Pinned",
-                                        tint = Color(0xFF8E8E93),
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.size(13.dp)
                                     )
                                     Spacer(modifier = Modifier.width(4.dp))
@@ -390,14 +412,14 @@ fun MorpsMessageCard(
                                     Spacer(modifier = Modifier.width(4.dp))
                                 }
 
-                                if (message.subId >= 0) {
+                                if (simLabel != null) {
                                     Surface(
                                         shape = RoundedCornerShape(4.dp),
                                         color = MaterialTheme.colorScheme.surfaceVariant,
                                         modifier = Modifier.padding(end = 4.dp)
                                     ) {
                                         Text(
-                                            text = "SIM ${message.subId + 1}",
+                                            text = simLabel,
                                             fontSize = 9.sp,
                                             fontWeight = FontWeight.Bold,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -410,7 +432,7 @@ fun MorpsMessageCard(
                                     text = dateString,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Normal,
-                                    color = Color(0xFF8E8E93)
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         }
@@ -462,13 +484,19 @@ fun MorpsMessageCard(
                                     AssistChip(
                                         onClick = {
                                             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                            clipboard.setPrimaryClip(ClipData.newPlainText("OTP Code", detectedOtp))
+                                            val clip = ClipData.newPlainText("OTP Code", detectedOtp)
+                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                                clip.description.extras = PersistableBundle().apply {
+                                                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                                                }
+                                            }
+                                            clipboard.setPrimaryClip(clip)
                                             Toast.makeText(context, "Copied OTP: $detectedOtp", Toast.LENGTH_SHORT).show()
                                         },
                                         label = { Text("📋 Copy OTP: $detectedOtp", fontWeight = FontWeight.Bold, fontSize = 11.sp) },
                                         colors = AssistChipDefaults.assistChipColors(
-                                            containerColor = Color(0xFF1E2838),
-                                            labelColor = Color(0xFF4C8DFF)
+                                            containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                                            labelColor = MaterialTheme.colorScheme.primary
                                         )
                                     )
                                 }
@@ -485,8 +513,8 @@ fun MorpsMessageCard(
                                             )
                                         },
                                         colors = AssistChipDefaults.assistChipColors(
-                                            containerColor = if (suspiciousUrl.riskLevel == "High") MorpsSpamRedBg else Color(0xFF222226),
-                                            labelColor = if (suspiciousUrl.riskLevel == "High") MorpsSpamRed else Color.LightGray
+                                            containerColor = if (suspiciousUrl.riskLevel == "High") MorpsSpamRedBg else MaterialTheme.colorScheme.surfaceVariant,
+                                            labelColor = if (suspiciousUrl.riskLevel == "High") MorpsSpamRed else MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     )
                                 }
@@ -526,7 +554,7 @@ fun MorpsMessageCard(
 
         // Subtle divider between conversations (indented after avatar)
         HorizontalDivider(
-            color = MaterialTheme.colorScheme.outlineVariant,
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
             thickness = 0.8.dp,
             modifier = Modifier
                 .fillMaxWidth()
@@ -537,52 +565,10 @@ fun MorpsMessageCard(
 }
 
     // PHISHING URL INSPECTOR MODAL
-    if (inspectingUrl != null) {
-        val inspection = inspectingUrl!!
-        AlertDialog(
-            onDismissRequest = { inspectingUrl = null },
-            title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = if (inspection.riskLevel == "High") Icons.Default.Warning else Icons.Default.Link,
-                        contentDescription = null,
-                        tint = if (inspection.riskLevel == "High") MorpsSpamRed else Color(0xFF4C8DFF)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("URL Security Inspector")
-                }
-            },
-            text = {
-                Column {
-                    Text(
-                        text = inspection.url,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Text("Risk Level: ${inspection.riskLevel}", fontWeight = FontWeight.Bold, color = if (inspection.riskLevel == "High") MorpsSpamRed else MorpsHamGreen)
-                    if (inspection.warningReason != null) {
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text("Reason: ${inspection.warningReason}", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    clipboard.setPrimaryClip(ClipData.newPlainText("URL", inspection.url))
-                    Toast.makeText(context, "URL copied", Toast.LENGTH_SHORT).show()
-                    inspectingUrl = null
-                }) {
-                    Text("Copy URL")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { inspectingUrl = null }) {
-                    Text("Close")
-                }
-            }
+    inspectingUrl?.let { inspection ->
+        UrlInspectorDialog(
+            inspection = inspection,
+            onDismiss = { inspectingUrl = null }
         )
     }
 }

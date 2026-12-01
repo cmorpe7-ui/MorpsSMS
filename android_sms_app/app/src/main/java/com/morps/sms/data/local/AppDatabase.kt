@@ -50,7 +50,6 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "morps_sms_spam_db"
                 )
-                    .fallbackToDestructiveMigration()
                     .build()
                 INSTANCE = instance
                 instance

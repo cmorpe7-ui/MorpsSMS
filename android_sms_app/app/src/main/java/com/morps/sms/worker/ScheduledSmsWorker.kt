@@ -21,11 +21,13 @@ class ScheduledSmsWorker(
             val sendResult = SmsSender.sendAndSaveSms(applicationContext, database, recipient, body, subId)
             if (sendResult.isSuccess) {
                 Result.success()
-            } else {
+            } else if (runAttemptCount < 2) {
                 Result.retry()
+            } else {
+                Result.failure()
             }
         } catch (_: Exception) {
-            Result.retry()
+            if (runAttemptCount < 2) Result.retry() else Result.failure()
         }
     }
 

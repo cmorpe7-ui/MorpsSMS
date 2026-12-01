@@ -28,22 +28,25 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.morps.sms.data.local.entity.MessageEntity
+import com.morps.sms.data.local.prefs.AppSettingsManager
 import com.morps.sms.ui.components.CustomizationAndSettingsDialog
 import com.morps.sms.ui.components.MorpsMessageCard
 import com.morps.sms.ui.theme.MorpsHamGreen
-import com.morps.sms.ui.theme.MorpsHamGreenBg
 import com.morps.sms.ui.theme.MorpsSpamRed
-import com.morps.sms.ui.theme.MorpsSpamRedBg
 import com.morps.sms.ui.viewmodel.MessagesViewModel
+import com.morps.sms.util.BiometricUtils
 import com.morps.sms.util.MessageCategory
+import com.morps.sms.util.SimUtils
 import com.morps.sms.util.SmartMessageAnalyzer
 import com.morps.sms.util.TransactionInfo
-import kotlinx.coroutines.launch
-import com.morps.sms.data.local.prefs.AppSettingsManager
-import com.morps.sms.util.BiometricUtils
 import java.text.SimpleDateFormat
 import java.util.*
+
+private enum class HomeTopBarMode {
+    NORMAL,
+    SEARCH,
+    SELECTION
+}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -52,7 +55,6 @@ fun HomeScreen(
     onComposeClick: () -> Unit
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val settingsManager = remember { AppSettingsManager.getInstance(context) }
     val listState = rememberLazyListState()
 
@@ -67,7 +69,6 @@ fun HomeScreen(
 
     val inboxMessages by viewModel.inboxMessages.collectAsState()
     val spamMessages by viewModel.spamMessages.collectAsState()
-    val unreadCount by viewModel.unreadCount.collectAsState()
     val spamCount by viewModel.spamCount.collectAsState()
 
     val selectedThreads by viewModel.selectedThreads.collectAsState()
@@ -75,6 +76,12 @@ fun HomeScreen(
     val starredMessages by viewModel.starredMessages.collectAsState()
 
     val selectedCategory by settingsManager.selectedCategory.collectAsState()
+
+    val simLabelsBySubId = remember {
+        SimUtils.getAvailableSims(context)
+            .filter { it.subscriptionId >= 0 }
+            .associate { it.subscriptionId to "SIM ${it.slotIndex + 1}" }
+    }
 
     val filteredInboxList = remember(inboxMessages, starredMessages, selectedCategory) {
         when (selectedCategory) {
@@ -127,6 +134,11 @@ fun HomeScreen(
     }
 
     val currentList = if (isViewingSpam) spamMessages else filteredInboxList
+    val topBarMode = when {
+        isSelectionMode -> HomeTopBarMode.SELECTION
+        isSearching -> HomeTopBarMode.SEARCH
+        else -> HomeTopBarMode.NORMAL
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -137,317 +149,304 @@ fun HomeScreen(
                     .background(MaterialTheme.colorScheme.background)
                     .statusBarsPadding()
             ) {
-                // 1. SELECTION MODE TOP BAR
-                AnimatedVisibility(
-                    visible = isSelectionMode,
-                    enter = fadeIn(animationSpec = tween(200, easing = FastOutSlowInEasing)) +
-                            expandVertically(animationSpec = spring(dampingRatio = 0.9f, stiffness = 400f)),
-                    exit = fadeOut(animationSpec = tween(150, easing = FastOutLinearInEasing)) +
-                            shrinkVertically(animationSpec = tween(150, easing = FastOutLinearInEasing))
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(onClick = { viewModel.clearSelection() }) {
-                                Icon(Icons.Default.Close, contentDescription = "Close selection", tint = Color.White)
-                            }
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = "${selectedThreads.size} selected",
-                                fontSize = 17.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White
-                            )
-                        }
-
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            TextButton(onClick = { viewModel.selectAll(currentList.map { it.sender }) }) {
-                                Text("Select all", fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
-                            }
-
-                            // 📌 PIN CONVERSATION ACTION
-                            if (!isViewingSpam) {
-                                val selectedMessages = currentList.filter { selectedThreads.contains(it.sender) }
-                                val allArePinned = selectedMessages.isNotEmpty() && selectedMessages.all { it.isPinned }
-
-                                IconButton(onClick = {
-                                    selectedMessages.forEach { msg ->
-                                        viewModel.togglePin(msg)
+                AnimatedContent(
+                    targetState = topBarMode,
+                    transitionSpec = {
+                        (fadeIn(tween(180)) + slideInVertically(tween(180)) { -it / 4 }) togetherWith
+                            (fadeOut(tween(140)) + slideOutVertically(tween(140)) { -it / 4 })
+                    },
+                    label = "homeTopBarMode"
+                ) { mode ->
+                    when (mode) {
+                        HomeTopBarMode.SELECTION -> {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    IconButton(onClick = { viewModel.clearSelection() }) {
+                                        Icon(
+                                            Icons.Default.Close,
+                                            contentDescription = "Close selection",
+                                            tint = MaterialTheme.colorScheme.onBackground
+                                        )
                                     }
-                                    Toast.makeText(
-                                        context,
-                                        if (allArePinned) "Conversations unpinned" else "Conversations pinned to top",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                    viewModel.clearSelection()
-                                }) {
-                                    Icon(
-                                        imageVector = Icons.Default.PushPin,
-                                        contentDescription = if (allArePinned) "Unpin" else "Pin",
-                                        tint = if (allArePinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onBackground
-                                    )
-                                }
-                            }
-
-                            // DELETE ACTION
-                            IconButton(onClick = { viewModel.deleteSelectedThreads() }) {
-                                Icon(
-                                    imageVector = Icons.Default.Delete,
-                                    contentDescription = "Delete selected",
-                                    tint = Color.White
-                                )
-                            }
-
-                            // SPAM OR RESTORE ACTION
-                            if (!isViewingSpam) {
-                                IconButton(onClick = {
-                                    val samples = currentList.filter { selectedThreads.contains(it.sender) }.associate { it.sender to it.body }
-                                    viewModel.markSelectedAsSpam(samples)
-                                    Toast.makeText(context, "Selected marked as Spam & blocked 🛡️", Toast.LENGTH_SHORT).show()
-                                }) {
-                                    Icon(Icons.Default.Shield, contentDescription = "Mark as Spam", tint = MorpsSpamRed)
-                                }
-                            } else {
-                                IconButton(onClick = {
-                                    viewModel.markSelectedAsNotSpam(currentList)
-                                    Toast.makeText(context, "Selected restored to Inbox & unblocked", Toast.LENGTH_SHORT).show()
-                                }) {
-                                    Icon(Icons.Default.CheckCircle, contentDescription = "Restore to Inbox", tint = MorpsHamGreen)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 2. STANDARD APP HEADER
-                AnimatedVisibility(
-                    visible = !isSelectionMode && !isSearching,
-                    enter = fadeIn(animationSpec = tween(200, easing = FastOutSlowInEasing)) +
-                            expandVertically(animationSpec = spring(dampingRatio = 0.9f, stiffness = 400f)),
-                    exit = fadeOut(animationSpec = tween(150, easing = FastOutLinearInEasing)) +
-                            shrinkVertically(animationSpec = tween(150, easing = FastOutLinearInEasing))
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        // Title: "Messages" or "< Spam and blocked"
-                        if (isViewingSpam) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                IconButton(onClick = { isViewingSpam = false }) {
-                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = MaterialTheme.colorScheme.onBackground)
-                                }
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = "Spam and blocked",
-                                    fontSize = 20.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onBackground
-                                )
-                            }
-                        } else {
-                            Text(
-                                text = "Messages",
-                                fontSize = 22.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onBackground
-                            )
-                        }
-
-                        // Right action icons: Search & 3-dots Menu
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(onClick = { viewModel.setSearching(true) }) {
-                                Icon(
-                                    imageVector = Icons.Default.Search,
-                                    contentDescription = "Search",
-                                    tint = MaterialTheme.colorScheme.onBackground
-                                )
-                            }
-
-                            Box {
-                                IconButton(onClick = { showMenu = true }) {
-                                    Icon(
-                                        imageVector = Icons.Default.MoreVert,
-                                        contentDescription = "Options",
-                                        tint = MaterialTheme.colorScheme.onBackground
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = "${selectedThreads.size} selected",
+                                        fontSize = 17.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onBackground
                                     )
                                 }
 
-                                DropdownMenu(
-                                    expanded = showMenu,
-                                    onDismissRequest = { showMenu = false },
-                                    modifier = Modifier.background(Color(0xFF222226))
-                                ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    TextButton(onClick = { viewModel.selectAll(currentList.map { it.sender }) }) {
+                                        Text("Select all", fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
+                                    }
+
                                     if (!isViewingSpam) {
-                                        DropdownMenuItem(
-                                            text = {
-                                                Row(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                                    verticalAlignment = Alignment.CenterVertically
-                                                ) {
-                                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                                        Icon(Icons.Default.Shield, contentDescription = null, tint = MorpsSpamRed, modifier = Modifier.size(18.dp))
-                                                        Spacer(modifier = Modifier.width(10.dp))
-                                                        Text("Spam and blocked", color = Color.White)
-                                                    }
-                                                    if (spamCount > 0) {
-                                                        Surface(shape = CircleShape, color = MorpsSpamRed) {
-                                                            Text(
-                                                                text = spamCount.toString(),
-                                                                color = Color.White,
-                                                                fontSize = 11.sp,
-                                                                fontWeight = FontWeight.Bold,
-                                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                                            )
-                                                        }
-                                                    }
-                                                }
-                                            },
-                                            onClick = {
-                                                showMenu = false
-                                                val settings = AppSettingsManager.getInstance(context)
-                                                val biometricLock = settings.biometricLock.value
-                                                val activity = context as? androidx.fragment.app.FragmentActivity
-                                                if (biometricLock && activity != null) {
-                                                    BiometricUtils.showBiometricPrompt(
-                                                        activity = activity,
-                                                        title = "Unlock Spam & Blocked",
-                                                        subtitle = "Verify your fingerprint or face to view spam messages",
-                                                        onSuccess = { isViewingSpam = true },
-                                                        onError = { msg ->
-                                                            Toast.makeText(context, "Authentication failed: $msg", Toast.LENGTH_SHORT).show()
-                                                        }
-                                                    )
-                                                } else {
-                                                    isViewingSpam = true
-                                                }
+                                        val selectedMessages = currentList.filter { selectedThreads.contains(it.sender) }
+                                        val allArePinned = selectedMessages.isNotEmpty() && selectedMessages.all { it.isPinned }
+
+                                        IconButton(onClick = {
+                                            selectedMessages.forEach { msg ->
+                                                viewModel.togglePin(msg)
                                             }
-                                        )
-                                    } else {
-                                        DropdownMenuItem(
-                                            text = {
-                                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    Icon(Icons.Default.Inbox, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                                                    Spacer(modifier = Modifier.width(10.dp))
-                                                    Text("Back to Inbox", color = Color.White)
-                                                }
-                                            },
-                                            onClick = {
-                                                showMenu = false
-                                                isViewingSpam = false
-                                            }
+                                            Toast.makeText(
+                                                context,
+                                                if (allArePinned) "Conversations unpinned" else "Conversations pinned to top",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                            viewModel.clearSelection()
+                                        }) {
+                                            Icon(
+                                                imageVector = Icons.Default.PushPin,
+                                                contentDescription = if (allArePinned) "Unpin" else "Pin",
+                                                tint = if (allArePinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onBackground
+                                            )
+                                        }
+                                    }
+
+                                    IconButton(onClick = { viewModel.deleteSelectedThreads() }) {
+                                        Icon(
+                                            imageVector = Icons.Default.Delete,
+                                            contentDescription = "Delete selected",
+                                            tint = MaterialTheme.colorScheme.onBackground
                                         )
                                     }
 
-                                    DropdownMenuItem(
-                                        text = {
-                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                Icon(Icons.Default.DoneAll, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                                                Spacer(modifier = Modifier.width(10.dp))
-                                                Text("Mark all as read", color = Color.White)
-                                            }
-                                        },
-                                        onClick = {
-                                            showMenu = false
-                                            inboxMessages.forEach { msg ->
-                                                viewModel.toggleReadStatus(msg.copy(isRead = false))
-                                            }
-                                            Toast.makeText(context, "All messages marked as read", Toast.LENGTH_SHORT).show()
+                                    if (!isViewingSpam) {
+                                        IconButton(onClick = {
+                                            viewModel.markSelectedAsSpam()
+                                            Toast.makeText(context, "Selected marked as Spam & blocked 🛡️", Toast.LENGTH_SHORT).show()
+                                        }) {
+                                            Icon(Icons.Default.Shield, contentDescription = "Mark as Spam", tint = MorpsSpamRed)
                                         }
-                                    )
-
-                                    DropdownMenuItem(
-                                        text = {
-                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                Icon(Icons.Default.QueryStats, contentDescription = null, tint = Color(0xFF4C8DFF), modifier = Modifier.size(18.dp))
-                                                Spacer(modifier = Modifier.width(10.dp))
-                                                Text("Financial Digest", color = Color.White)
-                                            }
-                                        },
-                                        onClick = {
-                                            showMenu = false
-                                            showDigestDialog = true
+                                    } else {
+                                        IconButton(onClick = {
+                                            viewModel.markSelectedAsNotSpam(currentList)
+                                            Toast.makeText(context, "Selected restored to Inbox & unblocked", Toast.LENGTH_SHORT).show()
+                                        }) {
+                                            Icon(Icons.Default.CheckCircle, contentDescription = "Restore to Inbox", tint = MorpsHamGreen)
                                         }
-                                    )
-
-                                    DropdownMenuItem(
-                                        text = {
-                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                Icon(Icons.Default.Science, contentDescription = null, tint = Color(0xFFFFB300), modifier = Modifier.size(18.dp))
-                                                Spacer(modifier = Modifier.width(10.dp))
-                                                Text("SMS Simulator", color = Color.White)
-                                            }
-                                        },
-                                        onClick = {
-                                            showMenu = false
-                                            showSimulatorDialog = true
-                                        }
-                                    )
-
-                                    HorizontalDivider(color = Color(0xFF333338))
-
-                                    DropdownMenuItem(
-                                        text = {
-                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                Icon(Icons.Default.Settings, contentDescription = null, tint = Color.LightGray, modifier = Modifier.size(18.dp))
-                                                Spacer(modifier = Modifier.width(10.dp))
-                                                Text("Settings", color = Color.White)
-                                            }
-                                        },
-                                        onClick = {
-                                            showMenu = false
-                                            showSettingsDialog = true
-                                        }
-                                    )
+                                    }
                                 }
                             }
                         }
-                    }
-                }
 
-                // 3. SEARCH FIELD
-                AnimatedVisibility(
-                    visible = isSearching && !isSelectionMode,
-                    enter = fadeIn(animationSpec = tween(200, easing = FastOutSlowInEasing)) +
-                            expandVertically(animationSpec = spring(dampingRatio = 0.9f, stiffness = 400f)),
-                    exit = fadeOut(animationSpec = tween(150, easing = FastOutLinearInEasing)) +
-                            shrinkVertically(animationSpec = tween(150, easing = FastOutLinearInEasing))
-                ) {
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = { viewModel.setSearchQuery(it) },
-                        placeholder = { Text("Search messages, contacts...", color = Color.Gray) },
-                        leadingIcon = {
-                            Icon(Icons.Default.Search, contentDescription = null, tint = Color.Gray)
-                        },
-                        trailingIcon = {
-                            IconButton(onClick = { viewModel.setSearching(false) }) {
-                                Icon(Icons.Default.Close, contentDescription = "Close Search", tint = Color.White)
+                        HomeTopBarMode.NORMAL -> {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (isViewingSpam) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        IconButton(onClick = { isViewingSpam = false }) {
+                                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = MaterialTheme.colorScheme.onBackground)
+                                        }
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = "Spam and blocked",
+                                            fontSize = 20.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onBackground
+                                        )
+                                    }
+                                } else {
+                                    Text(
+                                        text = "Messages",
+                                        fontSize = 22.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onBackground
+                                    )
+                                }
+
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    IconButton(onClick = { viewModel.setSearching(true) }) {
+                                        Icon(
+                                            imageVector = Icons.Default.Search,
+                                            contentDescription = "Search",
+                                            tint = MaterialTheme.colorScheme.onBackground
+                                        )
+                                    }
+
+                                    Box {
+                                        IconButton(onClick = { showMenu = true }) {
+                                            Icon(
+                                                imageVector = Icons.Default.MoreVert,
+                                                contentDescription = "Options",
+                                                tint = MaterialTheme.colorScheme.onBackground
+                                            )
+                                        }
+
+                                        DropdownMenu(
+                                            expanded = showMenu,
+                                            onDismissRequest = { showMenu = false },
+                                            modifier = Modifier.background(MaterialTheme.colorScheme.surface)
+                                        ) {
+                                            if (!isViewingSpam) {
+                                                DropdownMenuItem(
+                                                    text = {
+                                                        Row(
+                                                            modifier = Modifier.fillMaxWidth(),
+                                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                                            verticalAlignment = Alignment.CenterVertically
+                                                        ) {
+                                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                                Icon(Icons.Default.Shield, contentDescription = null, tint = MorpsSpamRed, modifier = Modifier.size(18.dp))
+                                                                Spacer(modifier = Modifier.width(10.dp))
+                                                                Text("Spam and blocked", color = MaterialTheme.colorScheme.onSurface)
+                                                            }
+                                                            if (spamCount > 0) {
+                                                                Spacer(modifier = Modifier.width(10.dp))
+                                                                Surface(shape = CircleShape, color = MorpsSpamRed) {
+                                                                    Text(
+                                                                        text = spamCount.toString(),
+                                                                        color = Color.White,
+                                                                        fontSize = 11.sp,
+                                                                        fontWeight = FontWeight.Bold,
+                                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+                                                    },
+                                                    onClick = {
+                                                        showMenu = false
+                                                        val settings = AppSettingsManager.getInstance(context)
+                                                        val biometricLock = settings.biometricLock.value
+                                                        val activity = context as? androidx.fragment.app.FragmentActivity
+                                                        if (biometricLock && activity != null) {
+                                                            BiometricUtils.showBiometricPrompt(
+                                                                activity = activity,
+                                                                title = "Unlock Spam & Blocked",
+                                                                subtitle = "Verify your fingerprint or face to view spam messages",
+                                                                onSuccess = { isViewingSpam = true },
+                                                                onError = { msg ->
+                                                                    Toast.makeText(context, "Authentication failed: $msg", Toast.LENGTH_SHORT).show()
+                                                                }
+                                                            )
+                                                        } else {
+                                                            isViewingSpam = true
+                                                        }
+                                                    }
+                                                )
+                                            } else {
+                                                DropdownMenuItem(
+                                                    text = {
+                                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                                            Icon(Icons.Default.Inbox, contentDescription = null, tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(18.dp))
+                                                            Spacer(modifier = Modifier.width(10.dp))
+                                                            Text("Back to Inbox", color = MaterialTheme.colorScheme.onSurface)
+                                                        }
+                                                    },
+                                                    onClick = {
+                                                        showMenu = false
+                                                        isViewingSpam = false
+                                                    }
+                                                )
+                                            }
+
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                                        Icon(Icons.Default.DoneAll, contentDescription = null, tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(18.dp))
+                                                        Spacer(modifier = Modifier.width(10.dp))
+                                                        Text("Mark all as read", color = MaterialTheme.colorScheme.onSurface)
+                                                    }
+                                                },
+                                                onClick = {
+                                                    showMenu = false
+                                                    viewModel.markAllAsRead()
+                                                    Toast.makeText(context, "All messages marked as read", Toast.LENGTH_SHORT).show()
+                                                }
+                                            )
+
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                                        Icon(Icons.Default.QueryStats, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                                        Spacer(modifier = Modifier.width(10.dp))
+                                                        Text("Financial Digest", color = MaterialTheme.colorScheme.onSurface)
+                                                    }
+                                                },
+                                                onClick = {
+                                                    showMenu = false
+                                                    showDigestDialog = true
+                                                }
+                                            )
+
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                                        Icon(Icons.Default.Science, contentDescription = null, tint = Color(0xFFFFB300), modifier = Modifier.size(18.dp))
+                                                        Spacer(modifier = Modifier.width(10.dp))
+                                                        Text("SMS Simulator", color = MaterialTheme.colorScheme.onSurface)
+                                                    }
+                                                },
+                                                onClick = {
+                                                    showMenu = false
+                                                    showSimulatorDialog = true
+                                                }
+                                            )
+
+                                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                                        Icon(Icons.Default.Settings, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                                                        Spacer(modifier = Modifier.width(10.dp))
+                                                        Text("Settings", color = MaterialTheme.colorScheme.onSurface)
+                                                    }
+                                                },
+                                                onClick = {
+                                                    showMenu = false
+                                                    showSettingsDialog = true
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
                             }
-                        },
-                        singleLine = true,
-                        shape = RoundedCornerShape(24.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 6.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = Color(0xFF4C8DFF),
-                            unfocusedBorderColor = Color(0xFF333338),
-                            focusedContainerColor = Color(0xFF161618),
-                            unfocusedContainerColor = Color(0xFF161618),
-                            focusedTextColor = Color.White,
-                            unfocusedTextColor = Color.White
-                        )
-                    )
+                        }
+
+                        HomeTopBarMode.SEARCH -> {
+                            OutlinedTextField(
+                                value = searchQuery,
+                                onValueChange = { viewModel.setSearchQuery(it) },
+                                placeholder = { Text("Search messages, contacts...") },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Search, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                },
+                                trailingIcon = {
+                                    IconButton(onClick = { viewModel.setSearching(false) }) {
+                                        Icon(Icons.Default.Close, contentDescription = "Close Search", tint = MaterialTheme.colorScheme.onSurface)
+                                    }
+                                },
+                                singleLine = true,
+                                shape = RoundedCornerShape(24.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = MaterialTheme.colorScheme.primary,
+                                    unfocusedBorderColor = MaterialTheme.colorScheme.outline,
+                                    focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                    focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                                    unfocusedTextColor = MaterialTheme.colorScheme.onSurface
+                                )
+                            )
+                        }
+                    }
                 }
 
                 // 4. TINY CATEGORIES ROW
@@ -488,14 +487,14 @@ fun HomeScreen(
                             )
 
                             Surface(
-                                shape = RoundedCornerShape(14.dp),
+                                shape = RoundedCornerShape(16.dp),
                                 color = categoryBgColor,
                                 border = if (!isSelected) BorderStroke(0.8.dp, categoryBorderColor) else null,
                                 onClick = { settingsManager.setSelectedCategory(category) },
-                                modifier = Modifier.height(28.dp)
+                                modifier = Modifier.height(32.dp)
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp),
+                                    modifier = Modifier.padding(horizontal = 12.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     val icon = when (category) {
@@ -510,12 +509,12 @@ fun HomeScreen(
                                         imageVector = icon,
                                         contentDescription = null,
                                         tint = iconTint,
-                                        modifier = Modifier.size(12.dp)
+                                        modifier = Modifier.size(14.dp)
                                     )
-                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
                                     Text(
                                         text = if (category == MessageCategory.STARRED && starredMessages.isNotEmpty()) "Starred (${starredMessages.size})" else category.title,
-                                        fontSize = 11.5.sp,
+                                        fontSize = 12.sp,
                                         fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
                                         color = categoryContentColor,
                                         letterSpacing = 0.2.sp
@@ -562,83 +561,87 @@ fun HomeScreen(
                 .padding(innerPadding)
                 .background(MaterialTheme.colorScheme.background)
         ) {
-            if (currentList.isEmpty()) {
-                EmptyStateView(
-                    isSpamTab = isViewingSpam,
-                    isSearchActive = searchQuery.isNotBlank(),
-                    selectedCategory = if (!isViewingSpam && searchQuery.isBlank()) selectedCategory else null,
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(MaterialTheme.colorScheme.background),
-                    contentPadding = PaddingValues(bottom = 80.dp)
-                ) {
-                    // Pinned conversations sort first naturally via Room ORDER BY isPinned DESC, timestamp DESC
-                    items(currentList, key = { it.id }) { message ->
-                        val isSelected = selectedThreads.contains(message.sender)
+            AnimatedContent(
+                targetState = isViewingSpam to currentList.isEmpty(),
+                transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
+                label = "inboxSpamContent"
+            ) { (viewingSpam, isEmpty) ->
+                if (isEmpty) {
+                    EmptyStateView(
+                        isSpamTab = viewingSpam,
+                        isSearchActive = searchQuery.isNotBlank(),
+                        selectedCategory = if (!viewingSpam && searchQuery.isBlank()) selectedCategory else null,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.background),
+                        contentPadding = PaddingValues(bottom = 88.dp)
+                    ) {
+                        items(currentList, key = { it.id }) { message ->
+                            val isSelected = selectedThreads.contains(message.sender)
 
-                        MorpsMessageCard(
-                            modifier = Modifier.animateItemPlacement(
-                                animationSpec = spring(
-                                    dampingRatio = Spring.DampingRatioLowBouncy,
-                                    stiffness = Spring.StiffnessLow
-                                )
-                            ),
-                            message = message,
-                            isSpamTab = isViewingSpam,
-                            isSelectionMode = isSelectionMode,
-                            isSelected = isSelected,
-                            searchQuery = searchQuery,
-                            onCardClick = {
-                                if (isSelectionMode) {
-                                    viewModel.toggleSelectThread(message.sender)
-                                } else {
-                                    ConversationActivity.start(
-                                        context = context,
-                                        sender = message.sender,
-                                        senderName = message.senderName,
-                                        isSpam = isViewingSpam
+                            MorpsMessageCard(
+                                modifier = Modifier.animateItemPlacement(
+                                    animationSpec = spring(
+                                        dampingRatio = Spring.DampingRatioNoBouncy,
+                                        stiffness = Spring.StiffnessMediumLow
                                     )
+                                ),
+                                message = message,
+                                isSpamTab = viewingSpam,
+                                simLabel = simLabelsBySubId[message.subId],
+                                isSelectionMode = isSelectionMode,
+                                isSelected = isSelected,
+                                searchQuery = searchQuery,
+                                onCardClick = {
+                                    if (isSelectionMode) {
+                                        viewModel.toggleSelectThread(message.sender)
+                                    } else {
+                                        ConversationActivity.start(
+                                            context = context,
+                                            sender = message.sender,
+                                            senderName = message.senderName,
+                                            isSpam = viewingSpam
+                                        )
+                                    }
+                                },
+                                onLongClick = {
+                                    viewModel.toggleSelectThread(message.sender)
+                                },
+                                onTogglePin = {
+                                    viewModel.togglePin(message)
+                                    Toast.makeText(
+                                        context,
+                                        if (message.isPinned) "Unpinned" else "Pinned to top",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                },
+                                onMarkAsSpam = {
+                                    viewModel.markAsSpam(message)
+                                    Toast.makeText(context, "Moved to Spam & blocked 🛡️", Toast.LENGTH_SHORT).show()
+                                },
+                                onMarkAsNotSpam = {
+                                    viewModel.markAsNotSpam(message)
+                                    Toast.makeText(context, "Restored to Inbox", Toast.LENGTH_SHORT).show()
+                                },
+                                onDelete = {
+                                    viewModel.deleteThread(message.sender)
+                                    Toast.makeText(context, "Conversation deleted", Toast.LENGTH_SHORT).show()
+                                },
+                                onMarkUnread = {
+                                    viewModel.toggleReadStatus(message)
+                                    Toast.makeText(
+                                        context,
+                                        if (message.isRead) "Marked as unread" else "Marked as read",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
                                 }
-                            },
-                            onLongClick = {
-                                viewModel.toggleSelectThread(message.sender)
-                            },
-                            onTogglePin = {
-                                viewModel.togglePin(message)
-                                Toast.makeText(
-                                    context,
-                                    if (message.isPinned) "Unpinned" else "Pinned to top",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            },
-                            onToggleStar = { viewModel.toggleStar(message) },
-                            onMarkAsSpam = {
-                                viewModel.markAsSpam(message)
-                                Toast.makeText(context, "Moved to Spam & blocked 🛡️", Toast.LENGTH_SHORT).show()
-                            },
-                            onMarkAsNotSpam = {
-                                viewModel.markAsNotSpam(message)
-                                Toast.makeText(context, "Restored to Inbox", Toast.LENGTH_SHORT).show()
-                            },
-                            onDelete = {
-                                viewModel.deleteThread(message.sender)
-                                Toast.makeText(context, "Conversation deleted", Toast.LENGTH_SHORT).show()
-                            },
-                            onDeleteAndSpam = { viewModel.deleteAndMarkSpam(message) },
-                            onMarkUnread = {
-                                viewModel.toggleReadStatus(message)
-                                Toast.makeText(
-                                    context,
-                                    if (message.isRead) "Marked as unread" else "Marked as read",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        )
+                            )
+                        }
                     }
                 }
             }
@@ -649,8 +652,8 @@ fun HomeScreen(
     if (showDigestDialog) {
         var transactions by remember { mutableStateOf<List<TransactionInfo>>(emptyList()) }
         LaunchedEffect(Unit) {
-            val all = viewModel.getAllMessages()
-            val parsed = all.mapNotNull { SmartMessageAnalyzer.extractTransaction(it.body, it.timestamp) }
+            val nonSpam = viewModel.getNonSpamMessages()
+            val parsed = nonSpam.mapNotNull { SmartMessageAnalyzer.extractTransaction(it.body, it.timestamp) }
             transactions = parsed.sortedByDescending { it.timestamp }
         }
 
@@ -658,7 +661,7 @@ fun HomeScreen(
             onDismissRequest = { showDigestDialog = false },
             title = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.AccountBalanceWallet, contentDescription = null, tint = Color(0xFF4C8DFF))
+                    Icon(Icons.Default.AccountBalanceWallet, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("Financial Spending Digest")
                 }
@@ -666,20 +669,24 @@ fun HomeScreen(
             text = {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     Text(
-                        text = "Aggregated purely on-device from your SMS banking receipts (GCash, Maya, Banks).",
+                        text = "Aggregated on-device from non-spam banking & wallet receipts (${transactions.size} detected).",
                         fontSize = 12.sp,
-                        color = Color.LightGray
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(modifier = Modifier.height(12.dp))
 
                     if (transactions.isEmpty()) {
-                        Text("No payment receipts or transaction texts detected yet.", fontSize = 13.sp)
+                        Text(
+                            "No payment receipts or transaction texts detected yet.",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     } else {
                         LazyColumn(modifier = Modifier.heightIn(max = 280.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             items(transactions) { tx ->
                                 Surface(
                                     shape = RoundedCornerShape(10.dp),
-                                    color = Color(0xFF1C1C1E),
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Row(
@@ -688,16 +695,21 @@ fun HomeScreen(
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Column {
-                                            Text(tx.serviceOrMerchant ?: "Payment", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color.White)
+                                            Text(
+                                                tx.serviceOrMerchant ?: "Payment",
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 13.sp,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
                                             val normTimestamp = if (tx.timestamp in 1L..99999999999L) tx.timestamp * 1000L else tx.timestamp
                                             val dateStr = SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()).format(Date(normTimestamp))
-                                            Text(dateStr, fontSize = 11.sp, color = Color.Gray)
+                                            Text(dateStr, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         }
                                         Text(
                                             "₱ ${tx.amount}",
                                             fontWeight = FontWeight.Bold,
                                             fontSize = 14.sp,
-                                            color = Color(0xFF4C8DFF)
+                                            color = MaterialTheme.colorScheme.primary
                                         )
                                     }
                                 }
@@ -708,7 +720,7 @@ fun HomeScreen(
             },
             confirmButton = {
                 TextButton(onClick = { showDigestDialog = false }) {
-                    Text("Done", color = Color(0xFF4C8DFF))
+                    Text("Done", color = MaterialTheme.colorScheme.primary)
                 }
             }
         )
@@ -770,7 +782,7 @@ private fun EmptyStateView(
             Icon(
                 imageVector = emptyIcon,
                 contentDescription = null,
-                tint = Color(0xFF333338),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
                 modifier = Modifier
                     .size(64.dp)
                     .graphicsLayer(scaleX = pulseScale, scaleY = pulseScale)
@@ -780,7 +792,7 @@ private fun EmptyStateView(
                 text = emptyText,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = Color(0xFF8E8E93)
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
     }
@@ -798,7 +810,7 @@ fun SmsSimulatorDialog(
         onDismissRequest = onDismiss,
         title = {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.Science, contentDescription = null, tint = Color(0xFF4C8DFF))
+                Icon(Icons.Default.Science, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("SMS Spam Simulator")
             }
@@ -808,7 +820,7 @@ fun SmsSimulatorDialog(
                 Text(
                     "Simulate an incoming SMS to test the on-device Bayesian classifier and Philippine spam heuristics:",
                     fontSize = 12.sp,
-                    color = Color.LightGray
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 OutlinedTextField(
                     value = senderInput,
@@ -863,9 +875,12 @@ fun SmsSimulatorDialog(
                         onSimulate(senderInput.trim(), bodyInput.trim())
                     }
                 },
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4C8DFF))
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary
+                )
             ) {
-                Text("Test Ingestion", color = Color.White)
+                Text("Test Ingestion")
             }
         },
         dismissButton = {

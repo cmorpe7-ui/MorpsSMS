@@ -3,7 +3,7 @@ package com.morps.sms.util
 import android.content.Context
 import android.net.Uri
 import android.provider.ContactsContract
-import java.util.concurrent.ConcurrentHashMap
+import androidx.collection.LruCache
 
 data class ContactDetails(
     val name: String?,
@@ -13,15 +13,15 @@ data class ContactDetails(
 
 object ContactUtils {
 
-    private val cache = ConcurrentHashMap<String, ContactDetails>()
+    private val cache = LruCache<String, ContactDetails>(300)
 
     /**
-     * Resolves display name, contact photo URI, and contact existence with in-memory caching.
+     * Resolves display name, contact photo URI, and contact existence with bounded LRU caching.
      */
     fun getContactDetails(context: Context, phoneNumber: String): ContactDetails {
         if (phoneNumber.isBlank()) return ContactDetails(null, null, false)
         val cleanNumber = phoneNumber.trim()
-        cache[cleanNumber]?.let { return it }
+        cache.get(cleanNumber)?.let { return it }
 
         return try {
             val uri = Uri.withAppendedPath(
@@ -51,9 +51,9 @@ object ContactUtils {
                 }
             } ?: ContactDetails(name = null, photoUri = null, isContact = false)
 
-            cache[cleanNumber] = details
+            cache.put(cleanNumber, details)
             details
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             ContactDetails(name = null, photoUri = null, isContact = false)
         }
     }
@@ -66,13 +66,6 @@ object ContactUtils {
     }
 
     /**
-     * Resolves the display name of a contact, or returns null if not saved.
-     */
-    fun getContactName(context: Context, phoneNumber: String): String? {
-        return getContactDetails(context, phoneNumber).name
-    }
-
-    /**
      * Resolves contact photo thumbnail URI if available.
      */
     fun getContactPhotoUri(context: Context, phoneNumber: String): String? {
@@ -80,6 +73,6 @@ object ContactUtils {
     }
 
     fun clearCache() {
-        cache.clear()
+        cache.evictAll()
     }
 }

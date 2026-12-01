@@ -3,6 +3,7 @@ package com.morps.sms.receiver
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import com.morps.sms.util.NotificationUtils
 
 /**
  * Required component for Default SMS app qualification in Android.
@@ -10,6 +11,6 @@ import android.content.Intent
  */
 class MmsDeliverReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        // MMS delivery handling if MMS support is expanded
+        NotificationUtils.showMmsUnsupportedNotification(context)
     }
 }

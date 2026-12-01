@@ -12,6 +12,7 @@ import android.os.Looper
 import android.provider.Telephony
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModelProvider
 import com.morps.sms.SpamBlockerApp
@@ -19,6 +20,7 @@ import com.morps.sms.ui.screens.HomeScreen
 import com.morps.sms.ui.theme.MorpsTheme
 import com.morps.sms.ui.viewmodel.MessagesViewModel
 import com.morps.sms.ui.viewmodel.MessagesViewModelFactory
+import com.morps.sms.util.ContactUtils
 
 class MainActivity : FragmentActivity() {
 
@@ -28,14 +30,13 @@ class MainActivity : FragmentActivity() {
     private val defaultSmsRoleLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) {
-        // Automatically sync all existing SMS from system when default role is granted
+        requestAppPermissions()
         viewModel.syncExistingSms(this)
     }
 
     private val requestPermissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
-        // Automatically sync if SMS permission granted
         viewModel.syncExistingSms(this)
     }
 
@@ -46,8 +47,9 @@ class MainActivity : FragmentActivity() {
         val factory = MessagesViewModelFactory(app.repository)
         viewModel = ViewModelProvider(this, factory)[MessagesViewModel::class.java]
 
-        requestDefaultSmsRole()
-        requestAppPermissions()
+        if (!requestDefaultSmsRoleIfNeeded()) {
+            requestAppPermissions()
+        }
         registerSmsObserver()
 
         setContent {
@@ -82,6 +84,7 @@ class MainActivity : FragmentActivity() {
         val now = System.currentTimeMillis()
         if (::viewModel.isInitialized && (now - lastSyncTime > 45000L)) {
             lastSyncTime = now
+            ContactUtils.clearCache()
             viewModel.syncExistingSms(this)
         }
     }
@@ -118,17 +121,16 @@ class MainActivity : FragmentActivity() {
     }
 
     /**
-     * Prompts the user to set this app as the default SMS app
-     * so it can intercept, classify, and filter spam SMS.
+     * Prompts the user to set this app as the default SMS app if not already held.
+     * Returns true if a role-request dialog was launched.
      */
-    private fun requestDefaultSmsRole() {
+    private fun requestDefaultSmsRoleIfNeeded(): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val roleManager = getSystemService(Context.ROLE_SERVICE) as RoleManager
-            if (roleManager.isRoleAvailable(RoleManager.ROLE_SMS)) {
-                if (!roleManager.isRoleHeld(RoleManager.ROLE_SMS)) {
-                    val intent = roleManager.createRequestRoleIntent(RoleManager.ROLE_SMS)
-                    defaultSmsRoleLauncher.launch(intent)
-                }
+            if (roleManager.isRoleAvailable(RoleManager.ROLE_SMS) && !roleManager.isRoleHeld(RoleManager.ROLE_SMS)) {
+                val intent = roleManager.createRequestRoleIntent(RoleManager.ROLE_SMS)
+                defaultSmsRoleLauncher.launch(intent)
+                return true
             }
         } else {
             val defaultPackage = Telephony.Sms.getDefaultSmsPackage(this)
@@ -137,12 +139,14 @@ class MainActivity : FragmentActivity() {
                     putExtra(Telephony.Sms.Intents.EXTRA_PACKAGE_NAME, packageName)
                 }
                 defaultSmsRoleLauncher.launch(intent)
+                return true
             }
         }
+        return false
     }
 
     /**
-     * Requests runtime contacts, SMS, and notification permissions
+     * Requests only ungranted runtime contacts, SMS, phone, and notification permissions.
      */
     private fun requestAppPermissions() {
         val permissions = mutableListOf(
@@ -155,6 +159,11 @@ class MainActivity : FragmentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             permissions.add(android.Manifest.permission.POST_NOTIFICATIONS)
         }
-        requestPermissionsLauncher.launch(permissions.toTypedArray())
+        val missing = permissions.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isNotEmpty()) {
+            requestPermissionsLauncher.launch(missing.toTypedArray())
+        }
     }
 }

@@ -1,9 +1,9 @@
 package com.morps.sms.ui.components
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
+import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -14,8 +14,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -36,9 +38,13 @@ import com.morps.sms.ui.theme.MorpsHamGreen
 import com.morps.sms.ui.theme.MorpsSpamRed
 import com.morps.sms.util.AppUpdateInfo
 import com.morps.sms.util.AppUpdateManager
+import com.morps.sms.util.BiometricUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun CustomizationAndSettingsDialog(
@@ -230,7 +236,17 @@ fun CustomizationAndSettingsDialog(
                             biometricLock = biometricLock,
                             onPrivacyChange = { settings.setNotificationPrivacy(it) },
                             onVibrationChange = { settings.setNotificationVibration(it) },
-                            onBiometricLockChange = { settings.setBiometricLock(it) }
+                            onBiometricLockChange = { enabled ->
+                                if (enabled && !BiometricUtils.isBiometricAvailable(context)) {
+                                    Toast.makeText(
+                                        context,
+                                        "Set up a device screen lock or biometric first",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                } else {
+                                    settings.setBiometricLock(enabled)
+                                }
+                            }
                         )
                         4 -> DataBackupTab(
                             repository = repository
@@ -672,7 +688,9 @@ private fun NotificationsTab(
 ) {
     Column(
         verticalArrangement = Arrangement.spacedBy(16.dp),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
     ) {
         Text("Notification Privacy & Security", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
 
@@ -749,16 +767,71 @@ private fun NotificationsTab(
 private fun DataBackupTab(repository: SmsRepository) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var restoreText by remember { mutableStateOf("") }
     var isExporting by remember { mutableStateOf(false) }
+    var isRestoring by remember { mutableStateOf(false) }
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            isExporting = true
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    try {
+                        val json = repository.exportBackupJson()
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(json.toByteArray(Charsets.UTF_8))
+                        } ?: return@withContext false
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+                isExporting = false
+                Toast.makeText(
+                    context,
+                    if (ok) "Backup saved to file" else "Failed to write backup file",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            isRestoring = true
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    try {
+                        val json = context.contentResolver.openInputStream(uri)?.use { input ->
+                            input.bufferedReader(Charsets.UTF_8).readText()
+                        } ?: return@withContext false
+                        repository.importBackupJson(json)
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+                isRestoring = false
+                Toast.makeText(
+                    context,
+                    if (ok) "Backup restored successfully!" else "Invalid backup file",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
 
     Column(
         verticalArrangement = Arrangement.spacedBy(16.dp),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
     ) {
         Text("Local Data Backup & Restore", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
         Text(
-            "Safeguard your messages and AI training locally. No cloud transmission; your data remains 100% private on your device.",
+            "Safeguard your messages, blacklist, and AI training locally. No cloud transmission; your data remains 100% private on your device.",
             fontSize = 12.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -771,47 +844,28 @@ private fun DataBackupTab(repository: SmsRepository) {
         ) {
             Column(modifier = Modifier.padding(14.dp)) {
                 Text("Export Backup", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                Text("Generates a JSON backup string containing your messages and settings.", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    "Saves a JSON file containing your messages, blocked numbers, and AI vocabulary.",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 Spacer(modifier = Modifier.height(10.dp))
                 Button(
                     onClick = {
-                        isExporting = true
-                        scope.launch {
-                            val json = repository.exportBackupJson()
-                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            clipboard.setPrimaryClip(ClipData.newPlainText("SMS_Backup", json))
-                            Toast.makeText(context, "Backup copied to clipboard!", Toast.LENGTH_LONG).show()
-                            isExporting = false
-                        }
+                        val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+                        exportLauncher.launch("MorpsSMS_Backup_$stamp.json")
                     },
+                    enabled = !isExporting && !isRestoring,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    ),
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(10.dp)
                 ) {
                     Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text(if (isExporting) "Exporting..." else "Copy Backup JSON to Clipboard")
-                }
-                Spacer(modifier = Modifier.height(8.dp))
-                OutlinedButton(
-                    onClick = {
-                        isExporting = true
-                        scope.launch {
-                            val json = repository.exportBackupJson()
-                            val sendIntent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-                                type = "text/plain"
-                                putExtra(android.content.Intent.EXTRA_SUBJECT, "Morps_SMS_Backup.json")
-                                putExtra(android.content.Intent.EXTRA_TEXT, json)
-                            }
-                            context.startActivity(android.content.Intent.createChooser(sendIntent, "Share or Save Backup"))
-                            isExporting = false
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp)
-                ) {
-                    Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Share / Save Backup File")
+                    Text(if (isExporting) "Saving Backup..." else "Save Backup File (.json)")
                 }
             }
         }
@@ -824,37 +878,23 @@ private fun DataBackupTab(repository: SmsRepository) {
         ) {
             Column(modifier = Modifier.padding(14.dp)) {
                 Text("Restore Backup", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                Text("Paste a previously exported JSON backup to restore messages.", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(modifier = Modifier.height(10.dp))
-                OutlinedTextField(
-                    value = restoreText,
-                    onValueChange = { restoreText = it },
-                    placeholder = { Text("Paste JSON backup here...") },
-                    maxLines = 3,
-                    modifier = Modifier.fillMaxWidth()
+                Text(
+                    "Pick a previously exported MorpsSMS JSON backup file to restore messages and filters.",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(modifier = Modifier.height(10.dp))
                 OutlinedButton(
                     onClick = {
-                        if (restoreText.isNotBlank()) {
-                            scope.launch {
-                                val success = repository.importBackupJson(restoreText.trim())
-                                if (success) {
-                                    Toast.makeText(context, "Backup restored successfully!", Toast.LENGTH_SHORT).show()
-                                    restoreText = ""
-                                } else {
-                                    Toast.makeText(context, "Invalid backup format", Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                        }
+                        importLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
                     },
-                    enabled = restoreText.isNotBlank(),
+                    enabled = !isExporting && !isRestoring,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(10.dp)
                 ) {
                     Icon(Icons.Default.Restore, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Restore from Pasted JSON")
+                    Text(if (isRestoring) "Restoring..." else "Choose Backup File (.json)")
                 }
             }
         }

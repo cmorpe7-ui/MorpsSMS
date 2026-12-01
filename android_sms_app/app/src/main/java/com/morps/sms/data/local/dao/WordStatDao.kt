@@ -21,12 +21,6 @@ interface WordStatDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertOrUpdate(stats: List<WordStatEntity>)
 
-    @Query("SELECT * FROM word_stats WHERE word = :word LIMIT 1")
-    suspend fun getWordStat(word: String): WordStatEntity?
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertOrUpdateWord(stat: WordStatEntity)
-
-    @Query("SELECT COUNT(*) FROM word_stats")
-    suspend fun count(): Int
+    @Query("SELECT * FROM word_stats")
+    suspend fun getAllStats(): List<WordStatEntity>
 }

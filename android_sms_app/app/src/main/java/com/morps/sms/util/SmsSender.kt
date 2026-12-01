@@ -20,6 +20,11 @@ object SmsSender {
         subId: Int
     ): Result<MessageEntity> = withContext(Dispatchers.IO) {
         try {
+            val normalizedRecipient = SmartMessageAnalyzer.normalizeAddress(recipient)
+            if (normalizedRecipient.isBlank()) {
+                return@withContext Result.failure(IllegalArgumentException("Empty recipient"))
+            }
+
             // 1. Resolve SmsManager (with Dual-SIM subscription if selected)
             val smsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val base = context.getSystemService(SmsManager::class.java)
@@ -32,19 +37,19 @@ object SmsSender {
             // Split long message if >160 chars
             val parts = smsManager.divideMessage(body)
             if (parts.size > 1) {
-                smsManager.sendMultipartTextMessage(recipient, null, parts, null, null)
+                smsManager.sendMultipartTextMessage(normalizedRecipient, null, parts, null, null)
             } else {
-                smsManager.sendTextMessage(recipient, null, body, null, null)
+                smsManager.sendTextMessage(normalizedRecipient, null, body, null, null)
             }
 
             val timestamp = System.currentTimeMillis()
-            val contactDetails = ContactUtils.getContactDetails(context, recipient)
+            val contactDetails = ContactUtils.getContactDetails(context, normalizedRecipient)
             val contactName = contactDetails.name
             val photoUri = contactDetails.photoUri
 
-            // 2. Save into Room DB as Outgoing
+            // 2. Save into Room DB as Outgoing (isolated so DB errors never report send failure)
             val entity = MessageEntity(
-                sender = recipient,
+                sender = normalizedRecipient,
                 senderName = contactName,
                 body = body,
                 timestamp = timestamp,
@@ -55,12 +60,16 @@ object SmsSender {
                 subId = subId,
                 contactPhotoUri = photoUri
             )
-            val id = database.messageDao().insertMessage(entity)
+            val id = try {
+                database.messageDao().insertMessage(entity)
+            } catch (_: Exception) {
+                0L
+            }
 
             // 3. Write to Android's Telephony.Sms.Sent provider
             try {
                 val values = ContentValues().apply {
-                    put(Telephony.Sms.ADDRESS, recipient)
+                    put(Telephony.Sms.ADDRESS, normalizedRecipient)
                     put(Telephony.Sms.BODY, body)
                     put(Telephony.Sms.DATE, timestamp)
                     put(Telephony.Sms.READ, 1)

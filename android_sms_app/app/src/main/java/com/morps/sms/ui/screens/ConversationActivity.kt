@@ -35,6 +35,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -45,14 +46,15 @@ import com.morps.sms.SpamBlockerApp
 import com.morps.sms.data.local.entity.MessageEntity
 import com.morps.sms.data.local.prefs.AppSettingsManager
 import com.morps.sms.data.local.prefs.BubbleShape
+import com.morps.sms.data.local.prefs.ChatTextSize
 import com.morps.sms.data.repository.SmsRepository
 import com.morps.sms.ui.components.ContactAvatar
+import com.morps.sms.ui.components.UrlInspectorDialog
 import com.morps.sms.ui.theme.*
 import com.morps.sms.util.SimInfo
 import com.morps.sms.util.SimUtils
 import com.morps.sms.util.SmartMessageAnalyzer
 import com.morps.sms.util.UrlInspection
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.*
@@ -62,7 +64,7 @@ class ConversationActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val sender = intent.getStringExtra(EXTRA_SENDER) ?: ""
+        val sender = SmartMessageAnalyzer.normalizeAddress(intent.getStringExtra(EXTRA_SENDER) ?: "")
         val senderName = intent.getStringExtra(EXTRA_SENDER_NAME)
         val isSpam = intent.getBooleanExtra(EXTRA_IS_SPAM, false)
 
@@ -142,6 +144,11 @@ fun ConversationScreen(
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
+    val settings = remember { AppSettingsManager.getInstance(context) }
+    val bubbleShapeMode by settings.bubbleShape.collectAsState()
+    val textSizeMode by settings.chatTextSize.collectAsState()
+    val accentPalette by settings.accentColor.collectAsState()
+
     val messages by repository.getConversationMessages(sender).collectAsState(initial = emptyList())
 
     var textInput by remember { mutableStateOf("") }
@@ -149,6 +156,10 @@ fun ConversationScreen(
 
     // SIM management
     val availableSims = remember { SimUtils.getAvailableSims(context) }
+    val simLabelsBySubId = remember(availableSims) {
+        availableSims.filter { it.subscriptionId >= 0 }
+            .associate { it.subscriptionId to "SIM ${it.slotIndex + 1}" }
+    }
     var selectedSimIndex by remember { mutableIntStateOf(0) }
     val currentSim: SimInfo? = availableSims.getOrNull(selectedSimIndex)
 
@@ -288,6 +299,7 @@ fun ConversationScreen(
                     .fillMaxWidth()
                     .background(MaterialTheme.colorScheme.surface)
                     .navigationBarsPadding()
+                    .imePadding()
                     .padding(horizontal = 12.dp, vertical = 6.dp)
             ) {
                 // Quick Canned Templates Row
@@ -330,9 +342,14 @@ fun ConversationScreen(
 
                         availableSims.forEachIndexed { index, sim ->
                             val isSelected = (index == selectedSimIndex)
+                            val simChipBg by animateColorAsState(
+                                targetValue = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                                animationSpec = tween(160),
+                                label = "simChipBg"
+                            )
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
-                                color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                                color = simChipBg,
                                 modifier = Modifier
                                     .padding(end = 6.dp)
                                     .clickable { selectedSimIndex = index }
@@ -341,7 +358,7 @@ fun ConversationScreen(
                                     text = "${sim.displayName} (${sim.carrierName})",
                                     fontSize = 11.sp,
                                     fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                                    color = if (isSelected) Color.Black else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                                 )
                             }
@@ -350,6 +367,22 @@ fun ConversationScreen(
                 }
 
                 // Input Bar with Schedule Button and Send
+                val canSend = textInput.isNotBlank() && !isSending
+                val sendScale by animateFloatAsState(
+                    targetValue = if (canSend || isSending) 1f else 0.92f,
+                    animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
+                    label = "sendBtnScale"
+                )
+                val sendBg by animateColorAsState(
+                    targetValue = if (canSend || isSending) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                    animationSpec = tween(160),
+                    label = "sendBtnBg"
+                )
+                val sendContentColor = if (canSend || isSending) {
+                    MaterialTheme.colorScheme.onPrimary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
@@ -379,7 +412,7 @@ fun ConversationScreen(
 
                     FloatingActionButton(
                         onClick = {
-                            if (textInput.isNotBlank() && !isSending) {
+                            if (canSend) {
                                 isSending = true
                                 val messageToSend = textInput.trim()
                                 textInput = ""
@@ -401,10 +434,12 @@ fun ConversationScreen(
                                 }
                             }
                         },
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = Color.Black,
+                        containerColor = sendBg,
+                        contentColor = sendContentColor,
                         shape = CircleShape,
-                        modifier = Modifier.size(46.dp)
+                        modifier = Modifier
+                            .size(46.dp)
+                            .scale(sendScale)
                     ) {
                         AnimatedContent(
                             targetState = isSending,
@@ -416,7 +451,7 @@ fun ConversationScreen(
                             if (sending) {
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(18.dp),
-                                    color = Color.Black,
+                                    color = sendContentColor,
                                     strokeWidth = 2.dp
                                 )
                             } else {
@@ -449,11 +484,15 @@ fun ConversationScreen(
                 ChatBubble(
                     modifier = Modifier.animateItemPlacement(
                         animationSpec = spring(
-                            dampingRatio = Spring.DampingRatioLowBouncy,
-                            stiffness = Spring.StiffnessLow
+                            dampingRatio = Spring.DampingRatioNoBouncy,
+                            stiffness = Spring.StiffnessMediumLow
                         )
                     ),
                     message = message,
+                    bubbleShapeMode = bubbleShapeMode,
+                    textSizeMode = textSizeMode,
+                    accentPalette = accentPalette,
+                    simLabel = simLabelsBySubId[message.subId],
                     onLongClick = { activeMessageForAction = message },
                     onInspectUrl = { inspectingUrl = it }
                 )
@@ -463,6 +502,17 @@ fun ConversationScreen(
 
     // SCHEDULE SMS DIALOG
     if (showScheduleDialog) {
+        val tomorrowDelayMs = remember(showScheduleDialog) {
+            val now = Calendar.getInstance()
+            val target = Calendar.getInstance().apply {
+                add(Calendar.DAY_OF_YEAR, 1)
+                set(Calendar.HOUR_OF_DAY, 9)
+                set(Calendar.MINUTE, 0)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }
+            (target.timeInMillis - now.timeInMillis).coerceAtLeast(60_000L)
+        }
         AlertDialog(
             onDismissRequest = { showScheduleDialog = false },
             title = {
@@ -484,7 +534,7 @@ fun ConversationScreen(
                     listOf(
                         "In 15 minutes" to (15 * 60 * 1000L),
                         "In 1 hour" to (60 * 60 * 1000L),
-                        "Tomorrow morning (9:00 AM)" to (12 * 60 * 60 * 1000L)
+                        "Tomorrow morning (9:00 AM)" to tomorrowDelayMs
                     ).forEach { (label, delayMs) ->
                         OutlinedButton(
                             onClick = {
@@ -578,7 +628,7 @@ fun ConversationScreen(
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = Color.Black
+                            contentColor = MaterialTheme.colorScheme.onPrimary
                         )
                     ) {
                         Icon(Icons.Default.Event, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -597,52 +647,10 @@ fun ConversationScreen(
     }
 
     // URL INSPECTOR MODAL
-    if (inspectingUrl != null) {
-        val inspection = inspectingUrl!!
-        AlertDialog(
-            onDismissRequest = { inspectingUrl = null },
-            title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = if (inspection.riskLevel == "High") Icons.Default.Warning else Icons.Default.Link,
-                        contentDescription = null,
-                        tint = if (inspection.riskLevel == "High") MorpsSpamRed else MaterialTheme.colorScheme.primary
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("URL Security Inspector")
-                }
-            },
-            text = {
-                Column {
-                    Text(
-                        text = inspection.url,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Text("Risk Level: ${inspection.riskLevel}", fontWeight = FontWeight.Bold, color = if (inspection.riskLevel == "High") MorpsSpamRed else MorpsHamGreen)
-                    if (inspection.warningReason != null) {
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text("Reason: ${inspection.warningReason}", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    clipboard.setPrimaryClip(ClipData.newPlainText("URL", inspection.url))
-                    Toast.makeText(context, "URL copied", Toast.LENGTH_SHORT).show()
-                    inspectingUrl = null
-                }) {
-                    Text("Copy URL")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { inspectingUrl = null }) {
-                    Text("Close")
-                }
-            }
+    inspectingUrl?.let { inspection ->
+        UrlInspectorDialog(
+            inspection = inspection,
+            onDismiss = { inspectingUrl = null }
         )
     }
 
@@ -835,6 +843,10 @@ fun ConversationScreen(
 @Composable
 fun ChatBubble(
     message: MessageEntity,
+    bubbleShapeMode: BubbleShape,
+    textSizeMode: ChatTextSize,
+    accentPalette: Long,
+    simLabel: String?,
     onLongClick: () -> Unit,
     onInspectUrl: (UrlInspection) -> Unit = {},
     modifier: Modifier = Modifier
@@ -842,11 +854,6 @@ fun ChatBubble(
     val context = LocalContext.current
     val isOutgoing = message.isOutgoing
     val alignment = if (isOutgoing) Alignment.CenterEnd else Alignment.CenterStart
-
-    val settings = AppSettingsManager.getInstance(context)
-    val bubbleShapeMode by settings.bubbleShape.collectAsState()
-    val textSizeMode by settings.chatTextSize.collectAsState()
-    val accentPalette by settings.accentColor.collectAsState()
 
     val bubbleShape = remember(bubbleShapeMode, isOutgoing) {
         when (bubbleShapeMode) {
@@ -868,7 +875,7 @@ fun ChatBubble(
     }
 
     val textColor = if (isOutgoing) {
-        if (accentPalette == 0xFFFFC915) Color.Black else Color.White
+        if (accentPalette == 0xFFFFC915L) Color.Black else Color.White
     } else {
         MaterialTheme.colorScheme.onSurface
     }
@@ -920,9 +927,9 @@ fun ChatBubble(
                             Spacer(modifier = Modifier.width(4.dp))
                         }
 
-                        if (message.subId >= 0) {
+                        if (simLabel != null) {
                             Text(
-                                text = "SIM ${message.subId + 1}",
+                                text = simLabel,
                                 fontSize = 9.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = textColor.copy(alpha = 0.6f)

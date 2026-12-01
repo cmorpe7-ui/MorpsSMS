@@ -1,6 +1,7 @@
 package com.morps.sms.util
 
 import androidx.collection.LruCache
+import com.morps.sms.ml.BayesClassifier
 import java.util.regex.Pattern
 
 data class UrlInspection(
@@ -47,20 +48,13 @@ object SmartMessageAnalyzer {
     private val YEAR_STRINGS = setOf("2024", "2025", "2026", "2027")
 
     private val URL_REGEX = Pattern.compile(
-        """(https?://[^\s/$.?#].[^\s]*)""",
+        """((?:https?://|www\.)[^\s/$.?#][^\s]*|(?:bit\.ly|tinyurl(?:\.[a-z]{2,})?|t\.me|cutt\.ly|shorturl(?:\.[a-z]{2,})?|is\.gd|rb\.gy|wa\.me|v\.gd|shor\.by|tiny\.cc|rebrand\.ly|s\.id|ow\.ly|bit\.do|gg\.gg|app\.link|shorten\.is|t\.ly)/[^\s]*|(?:[a-zA-Z0-9-]+\.)+(?:top|xyz|club|click|buzz|vip|work|live|link|rest|icu|cam|cyou|shop|cc|site|fun|online|pro|asia|pw|bar|cloud|one|win|bet|games|phdula)(?:/[^\s]*)?)""",
         Pattern.CASE_INSENSITIVE
     )
 
-    private val MOBILE_PATTERN = Pattern.compile("""^(\+?63|0)?9\d{9}$""")
-
-    private val SHORTENERS = listOf("bit.ly", "tinyurl.com", "t.me", "cutt.ly", "wa.me", "is.gd", "rb.gy", "v.gd")
-    private val SUSPICIOUS_TLDS = listOf(".top", ".xyz", ".club", ".click", ".buzz", ".vip", ".work", ".live", ".link")
-
-    private val BANK_KEYWORDS = listOf(
-        "gcash", "maya", "bdo", "bpi", "metrobank", "unionbank",
-        "security bank", "landbank", "rcbc", "bank account", "e-wallet",
-        "account suspended", "verify your account", "deactivated"
-    )
+    private val PH_LOCAL_MOBILE_REGEX = Regex("""^09\d{9}$""")
+    private val PH_INTL_MOBILE_REGEX = Regex("""^639\d{9}$""")
+    private val STRIP_PHONE_CHARS_REGEX = Regex("""[\s()-]""")
 
     private val TRANSACTION_KEYWORDS = listOf(
         "received", "sent", "paid", "payment", "transferred", "withdrawn",
@@ -82,7 +76,23 @@ object SmartMessageAnalyzer {
     private val TRANSACTION_REGEX = Pattern.compile(
         """(?:(?:PHP|Php|php|₱)\s*([\d,]+\.?\d*)|([\d,]+\.?\d*)\s*(?:PHP|Php|php|₱))"""
     )
-    private val CLEAN_SENDER_REGEX = Pattern.compile("[\\s-]+")
+
+    /**
+     * Normalizes Philippine mobile numbers (e.g. "0917-123-4567" -> "+639171234567")
+     * while preserving alphanumeric commercial sender IDs (e.g. "GCash", "BDO").
+     */
+    fun normalizeAddress(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        if (trimmed.any { it.isLetter() }) return trimmed
+
+        val stripped = trimmed.replace(STRIP_PHONE_CHARS_REGEX, "")
+        return when {
+            PH_LOCAL_MOBILE_REGEX.matches(stripped) -> "+63${stripped.substring(1)}"
+            PH_INTL_MOBILE_REGEX.matches(stripped) -> "+$stripped"
+            else -> stripped
+        }
+    }
 
     /**
      * Extracts OTP / verification code with zero-latency fast-path.
@@ -138,10 +148,12 @@ object SmartMessageAnalyzer {
      * Inspects URLs in message body with zero-latency fast-path.
      */
     fun inspectUrls(body: String): List<UrlInspection> {
-        // Fast-path: Skip regex if no link markers exist
-        if (!body.contains("http://") && !body.contains("https://") &&
-            !body.contains("t.me/") && !body.contains("bit.ly/") &&
-            !body.contains("tinyurl") && !body.contains("wa.me/")
+        val hasScheme = body.contains("http://", ignoreCase = true) ||
+            body.contains("https://", ignoreCase = true) ||
+            body.contains("www.", ignoreCase = true)
+        if (!hasScheme &&
+            !BayesClassifier.URL_SHORTENER_REGEX.containsMatchIn(body) &&
+            !BayesClassifier.SUSPICIOUS_TLD_REGEX.containsMatchIn(body)
         ) {
             return emptyList()
         }
@@ -151,19 +163,25 @@ object SmartMessageAnalyzer {
         val results = mutableListOf<UrlInspection>()
         val matcher = URL_REGEX.matcher(body)
         while (matcher.find()) {
-            val url = matcher.group(1) ?: continue
+            val rawUrl = matcher.group(1) ?: continue
+            val url = rawUrl.trimEnd('.', ',', ';', '!', '?', ')', ']', '"', '\'')
             val lower = url.lowercase()
 
-            val isShortener = SHORTENERS.any { lower.contains(it) }
-            val isSuspiciousTld = SUSPICIOUS_TLDS.any { lower.contains(it) }
+            val isShortener = BayesClassifier.URL_SHORTENER_REGEX.containsMatchIn(url)
+            val isRawIp = BayesClassifier.RAW_IP_URL_REGEX.containsMatchIn(url)
+            val isSuspiciousTld = BayesClassifier.SUSPICIOUS_TLD_REGEX.containsMatchIn(url)
             val isHttp = lower.startsWith("http://")
 
             val riskLevel: String
             val reason: String?
 
-            if (isShortener || isSuspiciousTld) {
+            if (isRawIp || isShortener || isSuspiciousTld) {
                 riskLevel = "High"
-                reason = if (isShortener) "Masked short link hides true destination" else "Suspicious domain extension frequently used in scams"
+                reason = when {
+                    isRawIp -> "Raw IP address link hides destination"
+                    isShortener -> "Masked short link hides true destination"
+                    else -> "Suspicious domain extension frequently used in scams"
+                }
             } else if (isHttp) {
                 riskLevel = "Medium"
                 reason = "Insecure unencrypted HTTP connection"
@@ -192,23 +210,37 @@ object SmartMessageAnalyzer {
      * Checks if a standard 11-digit mobile number is impersonating a bank or official brand.
      */
     fun isBankImpersonation(sender: String, body: String): Boolean {
-        val cacheKey = "$sender:$body"
+        val normalizedSender = normalizeAddress(sender)
+        val cacheKey = "$normalizedSender:$body"
         bankImpersonationCache.get(cacheKey)?.let { return it }
 
-        // Fast-path: Check keywords first before regex
-        val lowerBody = body.lowercase()
-        val hasBankKeyword = BANK_KEYWORDS.any { lowerBody.contains(it) }
+        val lowerDeobfuscated = BayesClassifier.deobfuscate(body.lowercase())
+        val hasBankKeyword = BayesClassifier.BANK_KEYWORDS.any { lowerDeobfuscated.contains(it) }
         if (!hasBankKeyword) {
             bankImpersonationCache.put(cacheKey, false)
             return false
         }
 
-        val cleanSender = sender.replace("\\s|-".toRegex(), "")
-        val isMobile = MOBILE_PATTERN.matcher(cleanSender).matches()
-
+        val isMobile = BayesClassifier.MOBILE_PATTERN.matcher(normalizedSender).matches()
         val isImpersonator = isMobile && hasBankKeyword
         bankImpersonationCache.put(cacheKey, isImpersonator)
         return isImpersonator
+    }
+
+    /**
+     * Returns true only if the message contains an OTP code and has no phishing/scam signals
+     * (URLs, mobile bank impersonation, gambling, loan, or fake-job keywords).
+     */
+    fun isSafeOtp(sender: String, body: String): Boolean {
+        if (extractOtp(body) == null) return false
+        if (inspectUrls(body).isNotEmpty()) return false
+        if (isBankImpersonation(sender, body)) return false
+
+        val lowerDeobfuscated = BayesClassifier.deobfuscate(body.lowercase())
+        if (BayesClassifier.GAMBLING_KEYWORDS.any { lowerDeobfuscated.contains(it) }) return false
+        if (BayesClassifier.LOAN_KEYWORDS.any { lowerDeobfuscated.contains(it) }) return false
+        if (BayesClassifier.JOB_KEYWORDS.any { lowerDeobfuscated.contains(it) }) return false
+        return true
     }
 
     /**
@@ -260,14 +292,14 @@ object SmartMessageAnalyzer {
         val cacheKey = "$sender|${senderName.orEmpty()}|${body.hashCode()}"
         categoryCache.get(cacheKey)?.let { return it }
 
-        val cleanSender = CLEAN_SENDER_REGEX.matcher(sender).replaceAll("")
-        val isMobileOrContact = !senderName.isNullOrBlank() || MOBILE_PATTERN.matcher(cleanSender).matches()
+        val cleanSender = normalizeAddress(sender)
+        val isMobileOrContact = !senderName.isNullOrBlank() || BayesClassifier.MOBILE_PATTERN.matcher(cleanSender).matches()
         val lowerBody = body.lowercase()
 
         // 1. Transactions & OTPs
         val hasOtp = extractOtp(body) != null
         val hasTransaction = extractTransaction(body, 0L) != null
-        val hasBankKeyword = BANK_KEYWORDS.any { lowerBody.contains(it) }
+        val hasBankKeyword = BayesClassifier.BANK_KEYWORDS.any { lowerBody.contains(it) }
 
         val result = if (hasOtp || hasTransaction || (!isMobileOrContact && (hasBankKeyword || TRANSACTION_KEYWORDS.any { lowerBody.contains(it) }))) {
             MessageCategory.TRANSACTIONS

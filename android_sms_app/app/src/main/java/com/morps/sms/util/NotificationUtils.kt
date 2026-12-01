@@ -10,24 +10,23 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
 import androidx.core.app.RemoteInput
 import com.morps.sms.R
+import com.morps.sms.data.local.prefs.AppSettingsManager
+import com.morps.sms.data.local.prefs.NotificationPrivacy
 import com.morps.sms.receiver.NotificationActionReceiver
+import com.morps.sms.ui.MainActivity
 import com.morps.sms.ui.screens.ConversationActivity
 
 object NotificationUtils {
 
     private const val CHANNEL_ID_VIBRATE = "inbox_sms_channel_vibrate"
     private const val CHANNEL_ID_SILENT = "inbox_sms_channel_silent"
+    private const val MMS_NOTIFICATION_ID = 9001
 
-    fun showNotification(context: Context, sender: String, messageSnippet: String) {
-        val notificationManager =
-            context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-
-        val settings = com.morps.sms.data.local.prefs.AppSettingsManager.getInstance(context)
-        val privacy = settings.notificationPrivacy.value
-        val vibrate = settings.notificationVibration.value
-        val targetChannelId = if (vibrate) CHANNEL_ID_VIBRATE else CHANNEL_ID_SILENT
-
-        // Create Channel for Android 8.0+
+    private fun ensureChannel(
+        notificationManager: NotificationManager,
+        targetChannelId: String,
+        vibrate: Boolean
+    ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 targetChannelId,
@@ -42,15 +41,36 @@ object NotificationUtils {
             }
             notificationManager.createNotificationChannel(channel)
         }
+    }
+
+    fun showNotification(
+        context: Context,
+        sender: String,
+        displayName: String,
+        messageSnippet: String
+    ) {
+        val notificationManager =
+            context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        val settings = AppSettingsManager.getInstance(context)
+        val privacy = settings.notificationPrivacy.value
+        val vibrate = settings.notificationVibration.value
+        val targetChannelId = if (vibrate) CHANNEL_ID_VIBRATE else CHANNEL_ID_SILENT
+
+        ensureChannel(notificationManager, targetChannelId, vibrate)
 
         val notificationId = sender.hashCode()
+        val isFullPrivacy = privacy == NotificationPrivacy.FULL
+        val detectedOtp = if (isFullPrivacy && SmartMessageAnalyzer.isSafeOtp(sender, messageSnippet)) {
+            SmartMessageAnalyzer.extractOtp(messageSnippet)
+        } else {
+            null
+        }
 
-        // Detect OTP / verification code
-        val detectedOtp = SmartMessageAnalyzer.extractOtp(messageSnippet)
-
-        // 1. Content Intent: Opens ConversationActivity directly!
+        // 1. Content Intent: Opens ConversationActivity with raw address key
         val openIntent = Intent(context, ConversationActivity::class.java).apply {
             putExtra(ConversationActivity.EXTRA_SENDER, sender)
+            putExtra(ConversationActivity.EXTRA_SENDER_NAME, displayName.takeIf { it != sender })
             putExtra(ConversationActivity.EXTRA_IS_SPAM, false)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -61,7 +81,7 @@ object NotificationUtils {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        // 2. Action: Dedicated Quick Copy OTP (Primary Action if OTP present)
+        // 2. Action: Dedicated Quick Copy OTP (only when privacy allows showing content)
         val copyAction = if (detectedOtp != null) {
             val copyIntent = Intent(context, NotificationActionReceiver::class.java).apply {
                 action = NotificationActionReceiver.ACTION_COPY_OTP
@@ -125,18 +145,11 @@ object NotificationUtils {
             .build()
 
         val (titleText, contentSnippet) = when (privacy) {
-            com.morps.sms.data.local.prefs.NotificationPrivacy.FULL -> {
-                Pair(sender, messageSnippet)
-            }
-            com.morps.sms.data.local.prefs.NotificationPrivacy.SENDER_ONLY -> {
-                Pair(sender, if (detectedOtp != null) "Verification code: $detectedOtp" else "New message received")
-            }
-            com.morps.sms.data.local.prefs.NotificationPrivacy.HIDE -> {
-                Pair("Messages", if (detectedOtp != null) "Verification code: $detectedOtp" else "New message received")
-            }
+            NotificationPrivacy.FULL -> Pair(displayName, messageSnippet)
+            NotificationPrivacy.SENDER_ONLY -> Pair(displayName, "New message received")
+            NotificationPrivacy.HIDE -> Pair("Messages", "New message received")
         }
 
-        // Build notification with MessagingStyle & CATEGORY_MESSAGE (required for Gboard & Android Autofill)
         val person = Person.Builder()
             .setName(titleText)
             .setKey(sender)
@@ -156,7 +169,6 @@ object NotificationUtils {
             .setContentIntent(openPendingIntent)
             .setAutoCancel(true)
 
-        // Dedicated OTP Copy action appears first
         copyAction?.let { builder.addAction(it) }
         builder.addAction(replyAction)
         builder.addAction(markReadAction)
@@ -166,5 +178,35 @@ object NotificationUtils {
         }
 
         notificationManager.notify(notificationId, builder.build())
+    }
+
+    fun showMmsUnsupportedNotification(context: Context) {
+        val notificationManager =
+            context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val settings = AppSettingsManager.getInstance(context)
+        val vibrate = settings.notificationVibration.value
+        val targetChannelId = if (vibrate) CHANNEL_ID_VIBRATE else CHANNEL_ID_SILENT
+        ensureChannel(notificationManager, targetChannelId, vibrate)
+
+        val openAppIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPendingIntent = PendingIntent.getActivity(
+            context,
+            MMS_NOTIFICATION_ID,
+            openAppIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val notification = NotificationCompat.Builder(context, targetChannelId)
+            .setSmallIcon(R.drawable.ic_message_sms)
+            .setContentTitle("MMS message received")
+            .setContentText("Multimedia/group MMS is not supported yet by MorpsSMS.")
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setContentIntent(openPendingIntent)
+            .setAutoCancel(true)
+            .build()
+
+        notificationManager.notify(MMS_NOTIFICATION_ID, notification)
     }
 }

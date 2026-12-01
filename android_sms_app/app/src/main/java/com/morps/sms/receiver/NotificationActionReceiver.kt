@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.PersistableBundle
 import android.widget.Toast
 import com.morps.sms.SpamBlockerApp
+import com.morps.sms.util.SmartMessageAnalyzer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -21,7 +22,8 @@ class NotificationActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val app = context.applicationContext as SpamBlockerApp
         val repository = app.repository
-        val sender = intent.getStringExtra(EXTRA_SENDER) ?: ""
+        val rawSender = intent.getStringExtra(EXTRA_SENDER) ?: ""
+        val sender = SmartMessageAnalyzer.normalizeAddress(rawSender)
         val notificationId = intent.getIntExtra(EXTRA_NOTIFICATION_ID, sender.hashCode())
 
         val notificationManager =
@@ -45,16 +47,22 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 }
             }
             ACTION_MARK_READ -> {
+                if (sender.isBlank()) return
+                val pendingResult = goAsync()
                 CoroutineScope(Dispatchers.IO).launch {
-                    repository.markThreadAsRead(sender)
-                    notificationManager.cancel(notificationId)
+                    try {
+                        repository.markThreadAsRead(sender)
+                        notificationManager.cancel(notificationId)
+                    } finally {
+                        pendingResult.finish()
+                    }
                 }
             }
             ACTION_REPLY -> {
                 val results = RemoteInput.getResultsFromIntent(intent)
                 val replyText = results?.getCharSequence(KEY_TEXT_REPLY)?.toString()
 
-                if (!replyText.isNullOrBlank()) {
+                if (sender.isNotBlank() && !replyText.isNullOrBlank()) {
                     val pendingResult = goAsync()
                     CoroutineScope(Dispatchers.IO).launch {
                         try {

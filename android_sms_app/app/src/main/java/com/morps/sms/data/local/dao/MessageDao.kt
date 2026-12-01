@@ -4,10 +4,16 @@ import androidx.room.*
 import com.morps.sms.data.local.entity.MessageEntity
 import kotlinx.coroutines.flow.Flow
 
+data class MessageKey(
+    val sender: String,
+    val timestamp: Long,
+    val body: String
+)
+
 @Dao
 interface MessageDao {
 
-    // Distinct latest message per conversation thread in Inbox, with pinned chats at the top!
+    // Distinct latest message per conversation thread in Inbox, with pinned chats at the top
     @Query("""
         SELECT m.* FROM messages m
         INNER JOIN (
@@ -17,7 +23,7 @@ interface MessageDao {
             GROUP BY sender
         ) latest ON m.sender = latest.sender AND m.timestamp = latest.max_timestamp
         WHERE m.isSpam = 0
-        GROUP BY m.sender
+        AND m.id = (SELECT MAX(id) FROM messages WHERE isSpam = 0 AND sender = m.sender AND timestamp = latest.max_timestamp)
         ORDER BY m.isPinned DESC, m.timestamp DESC
     """)
     fun getInboxConversations(): Flow<List<MessageEntity>>
@@ -32,7 +38,7 @@ interface MessageDao {
             GROUP BY sender
         ) latest ON m.sender = latest.sender AND m.timestamp = latest.max_timestamp
         WHERE m.isSpam = 1
-        GROUP BY m.sender
+        AND m.id = (SELECT MAX(id) FROM messages WHERE isSpam = 1 AND sender = m.sender AND timestamp = latest.max_timestamp)
         ORDER BY m.timestamp DESC
     """)
     fun getSpamConversations(): Flow<List<MessageEntity>>
@@ -52,7 +58,7 @@ interface MessageDao {
     @Query("SELECT COUNT(DISTINCT sender) FROM messages WHERE isSpam = 1")
     fun getSpamCount(): Flow<Int>
 
-    // Search query across sender name, number, or message body
+    // Search query across any message in non-spam threads, returning each matching thread's latest message
     @Query("""
         SELECT m.* FROM messages m
         INNER JOIN (
@@ -62,8 +68,12 @@ interface MessageDao {
             GROUP BY sender
         ) latest ON m.sender = latest.sender AND m.timestamp = latest.max_timestamp
         WHERE m.isSpam = 0
-        AND (m.sender LIKE '%' || :query || '%' OR m.senderName LIKE '%' || :query || '%' OR m.body LIKE '%' || :query || '%')
-        GROUP BY m.sender
+        AND m.id = (SELECT MAX(id) FROM messages WHERE isSpam = 0 AND sender = m.sender AND timestamp = latest.max_timestamp)
+        AND m.sender IN (
+            SELECT DISTINCT sender FROM messages
+            WHERE isSpam = 0
+            AND (sender LIKE '%' || :query || '%' OR senderName LIKE '%' || :query || '%' OR body LIKE '%' || :query || '%')
+        )
         ORDER BY m.isPinned DESC, m.timestamp DESC
     """)
     fun searchInbox(query: String): Flow<List<MessageEntity>>
@@ -83,9 +93,6 @@ interface MessageDao {
     @Query("UPDATE messages SET isPinned = :isPinned WHERE sender = :sender")
     suspend fun setThreadPinned(sender: String, isPinned: Boolean)
 
-    @Query("UPDATE messages SET isSpam = :isSpam WHERE id = :id")
-    suspend fun updateSpamStatus(id: Long, isSpam: Boolean)
-
     @Query("UPDATE messages SET isSpam = :isSpam, spamProbability = :probability WHERE id = :id")
     suspend fun updateMessageSpamScore(id: Long, isSpam: Boolean, probability: Float)
 
@@ -95,11 +102,11 @@ interface MessageDao {
     @Query("UPDATE messages SET isRead = 1 WHERE sender = :sender")
     suspend fun markThreadAsRead(sender: String)
 
+    @Query("UPDATE messages SET isRead = 1 WHERE isSpam = 0 AND isRead = 0")
+    suspend fun markAllInboxAsRead()
+
     @Delete
     suspend fun deleteMessage(message: MessageEntity)
-
-    @Query("DELETE FROM messages WHERE id = :id")
-    suspend fun deleteById(id: Long)
 
     @Query("DELETE FROM messages WHERE sender = :sender")
     suspend fun deleteThread(sender: String)
@@ -107,26 +114,17 @@ interface MessageDao {
     @Query("DELETE FROM messages WHERE sender IN (:senders)")
     suspend fun deleteMultipleThreads(senders: List<String>)
 
-    @Query("SELECT COUNT(*) FROM messages")
-    suspend fun getMessageCount(): Int
-
     @Query("SELECT MAX(timestamp) FROM messages")
     suspend fun getLatestTimestamp(): Long?
 
     @Query("SELECT COUNT(*) FROM messages WHERE sender = :sender AND timestamp = :timestamp")
     suspend fun messageExists(sender: String, timestamp: Long): Int
 
-    @Query("SELECT timestamp FROM messages WHERE timestamp >= :sinceTimestamp")
-    suspend fun getTimestampsSince(sinceTimestamp: Long): List<Long>
+    @Query("SELECT sender, timestamp, body FROM messages")
+    suspend fun getAllMessageKeys(): List<MessageKey>
 
-    @Query("SELECT timestamp FROM messages")
-    suspend fun getAllTimestamps(): List<Long>
-
-    @Query("SELECT sender || ':' || timestamp FROM messages")
-    suspend fun getAllMessageKeys(): List<String>
-
-    @Query("SELECT sender || ':' || timestamp FROM messages WHERE timestamp >= :sinceTimestamp")
-    suspend fun getMessageKeysSince(sinceTimestamp: Long): List<String>
+    @Query("SELECT sender, timestamp, body FROM messages WHERE timestamp >= :sinceTimestamp")
+    suspend fun getMessageKeysSince(sinceTimestamp: Long): List<MessageKey>
 
     @Query("SELECT * FROM messages WHERE isStarred = 1 ORDER BY timestamp DESC")
     fun getStarredMessages(): Flow<List<MessageEntity>>
@@ -136,4 +134,7 @@ interface MessageDao {
 
     @Query("SELECT * FROM messages ORDER BY timestamp ASC")
     suspend fun getAllMessagesList(): List<MessageEntity>
+
+    @Query("SELECT * FROM messages WHERE isSpam = 0 ORDER BY timestamp DESC")
+    suspend fun getNonSpamMessagesList(): List<MessageEntity>
 }
